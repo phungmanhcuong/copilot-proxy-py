@@ -262,7 +262,7 @@ def _retry_after(header: Optional[str], attempt: int) -> Optional[float]:
             wait = float(header)
         except ValueError:
             return None  # HTTP-date form: let the client handle it
-        if wait != wait or wait < 0 or wait > MAX_RETRY_WAIT:  # NaN, negative, or too long
+        if math.isnan(wait) or wait < 0 or wait > MAX_RETRY_WAIT:  # NaN, negative, or too long
             return None
         return wait
     return min(MAX_RETRY_WAIT, 1.5 * (2 ** attempt))
