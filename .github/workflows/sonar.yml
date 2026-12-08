@@ -4,6 +4,8 @@ name: sonar
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,9 +13,10 @@ permissions:
 
 jobs:
   sonar:
-    uses: phungmanhcuong/sonar-ci/.github/workflows/sonar.yml@88f3823168eca662948193b5f0de479a8efb25d2 # v1.1.0
+    uses: phungmanhcuong/sonar-ci/.github/workflows/sonar.yml@4573201ca6bf40fa65acd11a5f582162be02503f # v1.2.0
     with:
       language: none
       python-version: "3.13"
     secrets:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_PR_TOKEN: ${{ secrets.SONAR_PR_TOKEN }}
