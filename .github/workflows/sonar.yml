@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   sonar:
-    uses: phungmanhcuong/sonar-ci/.github/workflows/sonar.yml@ac37c3f1cdbaaebe5c3328739fcaa9aeb070e7e6 # v1.0.0
+    uses: phungmanhcuong/sonar-ci/.github/workflows/sonar.yml@88f3823168eca662948193b5f0de479a8efb25d2 # v1.1.0
     with:
       language: none
       python-version: "3.13"
