@@ -1,0 +1,19 @@
+# Shared SonarQube analysis (phungmanhcuong/sonar-ci). Settings: sonar-project.properties.
+name: sonar
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sonar:
+    uses: phungmanhcuong/sonar-ci/.github/workflows/sonar.yml@ac37c3f1cdbaaebe5c3328739fcaa9aeb070e7e6 # v1.0.0
+    with:
+      language: none
+      python-version: "3.13"
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
