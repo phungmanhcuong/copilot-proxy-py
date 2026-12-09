@@ -307,10 +307,10 @@ def upstream_proxy(scheme: str, host: str) -> Optional[tuple[str, int, dict[str,
     url = proxies.get(scheme) or proxies.get("all")
     if not url:
         return None
-    p = urllib.parse.urlsplit(url if "://" in url else "http://" + url)
+    p = urllib.parse.urlsplit(url if "://" in url else "//" + url)  # no scheme: parse it as host[:port]
     if p.scheme not in ("http", "") or not p.hostname:
         # fail closed: going direct could bypass a required egress proxy
-        raise OSError(f"Unsupported {p.scheme}:// proxy for {scheme} (only http:// proxies)")
+        raise OSError(f"Unsupported {p.scheme or 'http'}:// proxy for {scheme} (only http:// proxies)")
     try:
         port = p.port or 8080
     except ValueError:
