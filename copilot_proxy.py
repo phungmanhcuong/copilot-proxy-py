@@ -2582,7 +2582,7 @@ def tcp_server(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatalog
     except OSError as exc:
         raise SystemExit(f"copilot_proxy: cannot listen on {args.host}:{args.port}: {exc}")
     shown = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
-    return server, f"http://{shown}:{args.port}"
+    return server, f"http://{shown}:{args.port}"  # NOSONAR(python:S5332): this is our own local listener, plain HTTP by design (no TLS in http.server)
 
 
 def build_server(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatalog, guard: RequestGuard,
