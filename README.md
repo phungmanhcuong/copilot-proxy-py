@@ -252,7 +252,7 @@ its switch, what the proxy keeps, the scan of 26 Nov 2026 and how to check it yo
   every website with `Access-Control-Allow-Origin: *`.
 
 A scan of 26 Nov 2026 (static analysis, the git history, 28 live probes) found no high-severity issue in the
-code. Its findings are fixed, and `python3 test_offline.py security hardening` runs the 21 checks that cover them.
+code. Its findings are fixed, and `pytest tests/test_security.py` runs the 21 checks that cover them.
 
 ## Endpoints
 - `POST /v1/messages`: Anthropic Messages, with or without streaming
@@ -313,22 +313,31 @@ Every failure gets an answer; the proxy doesn't close the connection without one
   (`{"role": "system", "content": [], "output_config": {...}}`, sent right after the prompt) never changes it.
 
 ## Tests
-`python3 test_offline.py` runs 119 checks against a fake Copilot upstream on 127.0.0.1. It needs no network, login or
-Copilot quota, and passes on Python 3.9 to 3.12. `python3 test_offline.py stream pool` runs only the groups whose
-name contains one of the words.
+```bash
+pip install -e '.[test]'   # pytest and pytest-cov; the proxy itself needs no package
+pytest                     # all tests
+pytest tests/test_security.py -k "host or key"   # one file, or the tests whose name matches
+pytest --cov=copilot_proxy --cov-report=term-missing
+```
+161 tests in `tests/` run against a fake Copilot upstream on 127.0.0.1 (`tests/helpers.py`). They need no network,
+login or Copilot quota, run on Python 3.9 and later (checked on 3.9 and 3.13), and cover 98 % of the lines of
+`copilot_proxy.py`. The Sonar workflow runs them on every push and pull request. The 119 checks of the former
+`test_offline.py` are all there, each with its id (`T1`, `P3`, `SC10`, ...) in the assertion message.
 
-| Group | Checks |
-|---|---|
-| Request, response and stream translation | 8 |
-| Model mapping, Claude Code env, context editing, helpers | 17 |
-| Routes (native, translated, OpenAI, count_tokens, stats) | 14 |
-| Malformed requests, Host / Origin / key | 17 |
-| Copilot errors, retries, fallback, unreachable upstream | 14 |
-| Context editing over the wire, fit to the model, rate limit, manual approval | 13 |
-| Connection reuse, IPv6 and Unix-socket listeners | 7 |
-| Default mode end to end: an account that serves the three Claude 5.5 models, and one that doesn't | 8 |
-| Security hardening: log and prompt text, client timeout, body limits, cross-site GET, `/token`, framing, API address | 11 |
-| Security controls that held in the scan: Host, Origin, client key, limits, header and profile injection, tokens in logs, TLS | 10 |
+| File | Tests | What it covers |
+|---|---|---|
+| `test_translation.py` | 6 | Request, response and stream translation between the Anthropic and OpenAI formats |
+| `test_models.py` | 17 | Model catalog and mapping, fit to the model, default mode with and without the Claude 5.5 models |
+| `test_context_edit.py` | 6 | Context editing: the edits that are added, and Copilot refusing them |
+| `test_pure_helpers.py` | 11 | Retry wait, host names, token estimate, initiator and vision flags, usage log, token file |
+| `test_routes.py` | 10 | Native, translated and OpenAI routes, count_tokens, stats, health |
+| `test_bad_requests.py` | 7 | Malformed requests, request framing, Host / Origin / client key |
+| `test_upstream_errors.py` | 10 | Copilot errors, retries, fallback, unreachable upstream |
+| `test_connections.py` | 13 | Rate limit, manual approval, connection reuse, IPv6 and Unix-socket listeners |
+| `test_upstream_link.py` | 12 | JSON requests to GitHub, HTTP(S)_PROXY and the CONNECT tunnel, the connection pool |
+| `test_security.py` | 20 | The security scan: 10 controls that held and 11 findings (log and prompt text, timeouts, limits, `/token`, API address) |
+| `test_auth.py` | 24 | Token file, editor login, device flow, the cached and background-refreshed Copilot token |
+| `test_cli.py` | 25 | Where the GitHub token comes from, `start` and its banner, `auth`, `check-usage`, `--sandbox-self` |
 
 ## License
 MIT. See `LICENSE`.

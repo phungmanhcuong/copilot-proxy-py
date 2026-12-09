@@ -174,7 +174,7 @@ which is a documented choice.
 | Measure | At the scan | After the fixes |
 |---|---|---|
 | Live probes that hold | 15 of 28 | 28 of 28 |
-| Checks in `test_offline.py` | 98 | 119 (11 for the findings, 10 for the controls that held) |
+| Offline checks (then `test_offline.py`, now `tests/`) | 98 | 119 (11 for the findings, 10 for the controls that held) |
 | bandit | 0 high, 2 medium, 2 low | the same 4 notes; see [Check it yourself](#check-it-yourself) |
 | Secrets in the git history (13 patterns) | 0 | 0 |
 
@@ -210,8 +210,9 @@ browser's own local-network rules treat requests to `127.0.0.1`, and the Copilot
 ## Check it yourself
 
 ```bash
-python3 test_offline.py security hardening   # the 21 security checks; no network, login or quota needed
-python3 test_offline.py                      # all 119 checks
+pip install -e '.[test]'
+pytest tests/test_security.py   # the 21 security checks; no network, login or quota needed
+pytest                          # all tests
 pip install bandit && bandit copilot_proxy.py
 ```
 

@@ -1,0 +1,187 @@
+"""Every route of the proxy against the fake Copilot upstream, and the /stats totals."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from tests.helpers import (
+    CHAT,
+    CHAT_SSE,
+    DEAD,
+    NATIVE,
+    NATIVE_SSE,
+    STATE,
+    USER,
+    FakeTokens,
+    call,
+    captured_log,
+    events,
+    msg,
+    start_proxy,
+    tool_history,
+)
+
+
+def test_models_and_native_route(base: str) -> None:
+    p = start_proxy(base)
+    s, _, b = call(p, "GET", "/v1/models")
+    assert (s, len(json.loads(b)["data"])) == (200, 2), "P1 models"
+    s, _, b = call(p, "POST", "/v1/messages", msg())
+    assert (s, STATE["seen"][-1][0], json.loads(b)["content"][0]["text"]) == (200, "/v1/messages", "ok"), (
+        "P2 native plain"
+    )
+    s, h, b = call(p, "POST", "/v1/messages?beta=true", msg(stream=True))
+    assert (s, b, h.get("content-type", "").split(";")[0]) == (200, "".join(NATIVE_SSE), "text/event-stream"), (
+        "P3 native stream: forwarded byte for byte"
+    )
+
+
+def test_translated_route(base: str) -> None:
+    p = start_proxy(base)
+    s, _, b = call(p, "POST", "/v1/messages", msg(CHAT))
+    assert (s, STATE["seen"][-1][0], json.loads(b)["content"][0]["text"], json.loads(b)["usage"]) == (
+        200,
+        "/chat/completions",
+        "ok",
+        {"input_tokens": 10, "output_tokens": 1},
+    ), "P4 translated plain"
+    s, _, b = call(p, "POST", "/v1/messages", msg(CHAT, stream=True))
+    evs = events(b)
+    assert (
+        s,
+        [d["delta"]["partial_json"] for _, d in evs if d.get("delta", {}).get("type") == "input_json_delta"],
+        [d["delta"]["stop_reason"] for e, d in evs if e == "message_delta"],
+        [e for e, _ in evs][-1],
+        "".join(d["delta"]["text"] for _, d in evs if d.get("delta", {}).get("type") == "text_delta"),
+    ) == (200, ['{"city":"Paris"}'], ["tool_use"], "message_stop", "hi"), "P5 translated tool stream"
+
+
+def test_count_tokens(base: str) -> None:
+    p = start_proxy(base)
+    s, _, b = call(p, "POST", "/v1/messages/count_tokens", {"model": NATIVE, "messages": USER})
+    est = call(p, "POST", "/v1/messages/count_tokens", {"model": CHAT, "messages": USER})
+    assert (s, json.loads(b), est[0], json.loads(est[2])["input_tokens"] > 0) == (
+        200,
+        {"input_tokens": 42},
+        200,
+        True,
+    ), "P6 count_tokens: exact for Claude, estimate otherwise"
+
+
+def test_initiator(base: str) -> None:
+    p = start_proxy(base)
+    call(p, "POST", "/v1/messages", msg(messages=tool_history(1)))
+    agent = STATE["seen"][-1][2].get("X-Initiator")
+    call(p, "POST", "/v1/messages", msg(messages=tool_history(1) + [{"role": "assistant", "content": "a"}] + USER))
+    assert (agent, STATE["seen"][-1][2].get("X-Initiator")) == ("agent", "user"), (
+        "P7 initiator: tool result = agent, typed follow-up = user"
+    )
+
+
+def test_default_mode_family_mapping(base: str) -> None:
+    only = start_proxy(base, any_model=False)
+    call(only, "POST", "/v1/messages", msg("claude-opus-4-8-20260101"))
+    s, _, _ = call(only, "POST", "/v1/chat/completions", {"model": "gpt-4.1", "messages": USER})
+    assert (STATE["seen"][-1][1]["model"], s, len(json.loads(call(only, "GET", "/v1/models")[2])["data"])) == (
+        "claude-opus-5.5",
+        400,
+        3,
+    ), "P9 default: family mapping, other models refused on OpenAI routes"
+
+
+def test_openai_routes_and_health(base: str) -> None:
+    p = start_proxy(base)
+    s, _, b = call(p, "POST", "/v1/chat/completions", {"model": CHAT, "messages": USER})
+    st, _, sb = call(p, "POST", "/v1/chat/completions", {"model": CHAT, "messages": USER, "stream": True})
+    assert (s, json.loads(b)["choices"][0]["message"]["content"], st, sb) == (200, "ok", 200, "".join(CHAT_SSE)), (
+        "P10 OpenAI chat: plain and stream passed through"
+    )
+    s, _, b = call(p, "POST", "/v1/responses", {"model": CHAT, "input": "hi"})
+    e = call(p, "POST", "/v1/embeddings", {"model": "text-embedding-3-small", "input": "x"})
+    assert (s, json.loads(b)["id"], e[0], STATE["seen"][-1][0]) == (200, "r1", 200, "/embeddings"), (
+        "P11 OpenAI responses and embeddings"
+    )
+    assert (
+        json.loads(call(p, "GET", "/health")[2])["status"],
+        call(p, "HEAD", "/")[0],
+        call(p, "OPTIONS", "/v1/messages")[0],
+        call(p, "GET", "/nope")[0],
+    ) == ("ok", 200, 204, 404), "P12 health, HEAD, OPTIONS, unknown GET"
+
+
+def test_native_limits_and_headers(base: str) -> None:
+    p = start_proxy(base)
+    big = msg(max_tokens=100000, thinking={"type": "enabled", "budget_tokens": 80000})
+    call(p, "POST", "/v1/messages", big)
+    sent = STATE["seen"][-1][1]
+    assert (sent["max_tokens"], sent["thinking"]["budget_tokens"], sent["model"]) == (64000, 62976, NATIVE), (
+        "P13 native: max_tokens and thinking budget kept inside the model limit"
+    )
+    hdr = {"anthropic-beta": "a-1, b-2", "anthropic-version": "2023-06-01", "x-secret": "no"}
+    call(p, "POST", "/v1/messages", msg(), headers=hdr)
+    up = {k.lower(): v for k, v in STATE["seen"][-1][2].items()}
+    assert (
+        [x.strip() for x in up.get("anthropic-beta", "").split(",")],
+        up.get("anthropic-version"),
+        "x-secret" in up,
+        up.get("authorization"),
+        up.get("copilot-integration-id"),
+    ) == (["a-1", "b-2"], "2023-06-01", False, "Bearer copilot-test", "vscode-chat"), (
+        "P14 native: Anthropic headers forwarded, others not; Copilot identity added"
+    )
+
+
+def test_stats(base: str) -> None:
+    p = start_proxy(base)
+    call(p, "POST", "/v1/messages", msg(stream=True))
+    call(p, "POST", "/v1/messages", msg(CHAT, stream=True))
+    call(p, "POST", "/v1/responses", {"model": CHAT, "input": "hi"})
+    STATE["script"] = ["400"]
+    call(p, "POST", "/v1/messages", msg())
+    s, _, b = call(p, "GET", "/stats")
+    t = json.loads(b)
+    assert (
+        s,
+        t["requests"],
+        t["errors"],
+        t["input_tokens"],
+        t["cache_read_input_tokens"],
+        t["output_tokens"],
+        t["cleared_input_tokens"],
+        sorted(t["by_route"]),
+        t["by_route"]["responses"]["input_tokens"],
+    ) == (200, 4, 1, 7 + 10 + 11, 90, 3 + 5 + 2, 500, ["native", "responses", "translate"], 11), (
+        "P8 stats: tokens read from every route's answer"
+    )
+
+
+def test_count_tokens_falls_back_to_the_estimate(base: str) -> None:
+    p = start_proxy(base)
+    count = {"model": NATIVE, "messages": [{"role": "user", "content": "x" * 370}]}
+    STATE["script"] = ["400"]
+    refused = call(p, "POST", "/v1/messages/count_tokens", count)
+    p.tm = FakeTokens(DEAD)  # Copilot cannot be reached any more
+    unreachable = call(p, "POST", "/v1/messages/count_tokens", count)
+    assert (refused[0], unreachable[0]) == (200, 200)
+    assert 100 < json.loads(refused[2])["input_tokens"] == json.loads(unreachable[2])["input_tokens"] < 120
+
+
+def test_a_bug_in_the_proxy_is_answered_with_500(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = start_proxy(base)
+
+    def broken(_requested: str) -> str:
+        raise RuntimeError("catalog broke")
+
+    monkeypatch.setattr(p.catalog, "resolve_model", broken)
+    with captured_log() as log:
+        s, _, b = call(p, "POST", "/v1/messages", msg())
+        openai = call(p, "POST", "/v1/chat/completions", {"model": CHAT, "messages": USER})
+    assert (s, json.loads(b)["error"]) == (
+        500,
+        {"type": "api_error", "message": "Proxy error: RuntimeError: catalog broke"},
+    )
+    assert (openai[0], json.loads(openai[2])["error"]["message"]) == (500, "Proxy error: RuntimeError: catalog broke")
+    assert "Traceback" in log.getvalue()  # the operator sees where it happened
+    assert call(p, "GET", "/health")[0] == 200

@@ -15,7 +15,9 @@ jobs:
   sonar:
     uses: phungmanhcuong/sonar-ci/.github/workflows/sonar.yml@4573201ca6bf40fa65acd11a5f582162be02503f # v1.2.0
     with:
-      language: none
+      language: python
+      setup-command: "pip install -e '.[test]'"
+      test-command: "pytest -q --cov=copilot_proxy --cov-report=xml:coverage.xml"
       python-version: "3.13"
     secrets:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
