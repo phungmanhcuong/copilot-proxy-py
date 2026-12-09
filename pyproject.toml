@@ -1,0 +1,29 @@
+# The proxy is one standard-library file and is run as a script (see README). This file only describes how its
+# tests run: `pip install -e '.[test]'` then `pytest`.
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "copilot-proxy-py"
+version = "0.0.0"
+description = "Single-file, standard-library proxy: Claude Code CLI and OpenAI clients on a GitHub Copilot subscription"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-cov>=5"]
+
+[tool.setuptools]
+py-modules = ["copilot_proxy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["copilot_proxy"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"

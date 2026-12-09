@@ -1,0 +1,148 @@
+"""Rate limit, manual approval, upstream connection reuse, IPv6 and Unix-socket listeners."""
+
+from __future__ import annotations
+
+import builtins
+import http.client
+import json
+import socket
+import stat
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import copilot_proxy as cp
+from tests.helpers import (
+    CHAT,
+    NATIVE,
+    NATIVE_SSE,
+    STATE,
+    USER,
+    FakeTokens,
+    call,
+    catalog_for,
+    msg,
+    reset_pool,
+    seen_since,
+    serve,
+    start_proxy,
+    stop,
+)
+
+needs_unix_sockets = pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="no Unix sockets on this platform")
+
+
+def test_rate_limit(base: str) -> None:
+    r = start_proxy(base, rate=30.0)
+    first = call(r, "POST", "/v1/messages", msg())[0]
+    s, h, _ = call(r, "POST", "/v1/messages", msg())
+    assert (first, s, h.get("retry-after", "").isdigit()) == (200, 429, True), "R1 rate limit 429 + Retry-After"
+    assert call(r, "POST", "/v1/embeddings", {"input": "x"})[0] == 429, "R2 rate limit covers /v1/embeddings"
+
+
+def test_manual_approval(proxy: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy.guard.manual_approval = True
+    answers = ["n", "y"]
+    monkeypatch.setattr(builtins, "input", lambda prompt="": answers.pop(0))
+    assert (call(proxy, "POST", "/v1/messages", msg())[0], call(proxy, "POST", "/v1/messages", msg())[0]) == (
+        403,
+        200,
+    ), "R3 --manual: refused = 403, approved = 200"
+
+
+def test_requests_share_one_upstream_connection(proxy: Any) -> None:
+    reset_pool()  # the proxy fixture's model list request does not count
+    codes = [
+        call(proxy, "POST", "/v1/messages", msg())[0],
+        call(proxy, "POST", "/v1/messages", msg(stream=True))[0],
+        call(proxy, "POST", "/v1/messages", msg(CHAT, stream=True))[0],
+        call(proxy, "POST", "/v1/messages/count_tokens", {"model": NATIVE, "messages": USER})[0],
+        call(proxy, "POST", "/v1/chat/completions", {"model": CHAT, "messages": USER, "stream": True})[0],
+    ]
+    assert (codes, STATE["conns"]) == ([200] * 5, 1), "K1 five requests in a row use one upstream connection"
+
+
+def test_kept_connection_closed_by_copilot(proxy: Any) -> None:
+    STATE["script"] = ["silent-close"]
+    a = call(proxy, "POST", "/v1/messages", msg())[0]
+    time.sleep(0.1)  # the fake upstream has closed the kept connection by now
+    assert (a, call(proxy, "POST", "/v1/messages", msg())[0]) == (200, 200), (
+        "K2 Copilot closed the kept connection: the next request still works"
+    )
+
+
+def test_closed_connection_noticed_while_sending(proxy: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cp, "_looks_open", lambda conn: True)  # the close goes unnoticed until the request is sent
+    STATE["script"], mark = ["silent-close"], len(STATE["seen"])
+    a = call(proxy, "POST", "/v1/messages", msg())[0]
+    time.sleep(0.1)
+    assert (a, call(proxy, "POST", "/v1/messages", msg())[0], len(seen_since(mark))) == (200, 200, 2), (
+        "K3 closed connection noticed only while sending: one retry on a new connection"
+    )
+
+
+def test_connection_close_header_from_copilot(proxy: Any) -> None:
+    reset_pool()
+    STATE["script"] = ["close-header"]
+    a = call(proxy, "POST", "/v1/messages/count_tokens", {"model": NATIVE, "messages": USER})[0]
+    assert (a, call(proxy, "POST", "/v1/messages", msg())[0], STATE["conns"]) == (200, 200, 2), (
+        "K4 'Connection: close' from Copilot: that connection is not reused"
+    )
+
+
+def test_parallel_requests(proxy: Any) -> None:
+    reset_pool()
+    codes = []
+
+    def worker() -> None:
+        for _ in range(4):
+            codes.append(call(proxy, "POST", "/v1/messages", msg(stream=True))[0])
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert (codes.count(200), STATE["conns"] <= 6) == (24, True), (
+        "K5 24 requests from 6 threads: all answered, at most 6 upstream connections"
+    )
+
+
+def test_listens_on_ipv6(base: str) -> None:
+    if not socket.has_ipv6:
+        pytest.skip("no IPv6 on this machine")
+    try:
+        six = start_proxy(base, addr=("::1", 0))
+    except OSError as exc:  # IPv6 compiled in, but no ::1 address here (some containers)
+        pytest.skip(f"cannot bind ::1: {exc}")
+    assert call(six, "GET", "/health")[0] == 200, "S1 listens on IPv6 (-H ::1)"
+
+
+@needs_unix_sockets
+def test_unix_socket_listener(base: str, short_tmp: Path) -> None:
+    path = short_tmp / "run" / "p.sock"
+    tm = FakeTokens(base)
+    srv = serve(cp.UnixProxyServer(str(path), tm, catalog_for(tm), cp.RequestGuard(None, False, False), False))
+
+    class UnixConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.connect(str(path))
+
+    conn = UnixConnection("localhost", timeout=10)
+    body = json.dumps(msg(stream=True)).encode()
+    conn.request("POST", "/v1/messages", body=body, headers={"Content-Type": "application/json"})
+    r = conn.getresponse()
+    answer = r.read().decode()
+    conn.request("GET", "/health")  # same connection again
+    again = conn.getresponse()
+    again.read()
+    conn.close()
+    mode = stat.S_IMODE(path.stat().st_mode)
+    stop(srv)
+    assert (r.status, answer, again.status, mode, path.exists()) == (200, "".join(NATIVE_SSE), 200, 0o600, False), (
+        "S2 Unix socket: stream, second request on the same connection, mode 0600, file removed at stop"
+    )
