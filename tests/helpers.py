@@ -10,6 +10,7 @@ import json
 import logging
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Iterator, Optional
 
@@ -339,3 +340,21 @@ def events(raw: Any) -> list[tuple[str, dict[str, Any]]]:
 def reset_pool() -> None:
     cp.UPSTREAM.clear()
     STATE["conns"] = 0
+
+
+class FakeGitHub:
+    """Stands in for copilot_proxy.http_json_request: gives the scripted answers in order (the last one again
+    after that) and keeps every call as (method, url, headers, payload)."""
+
+    def __init__(self, *answers: tuple[int, dict[str, Any]]):
+        self.answers = list(answers)
+        self.calls: list[tuple[str, str, dict[str, str], Any]] = []
+
+    def __call__(self, method: str, url: str, headers: Any = None, payload: Any = None) -> tuple[int, dict[str, Any]]:
+        self.calls.append((method, url, headers or {}, payload))
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+def copilot_token(token: str = "copilot-1", lifetime: float = 1500, **extra: Any) -> tuple[int, dict[str, Any]]:
+    """GitHub's answer to the Copilot token exchange."""
+    return 200, {"token": token, "expires_at": time.time() + lifetime, **extra}
