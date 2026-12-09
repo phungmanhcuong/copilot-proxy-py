@@ -95,6 +95,15 @@ def test_proxy_setting_forms(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cp.upstream_proxy("https", "") is None
     monkeypatch.setenv("HTTPS_PROXY", "proxy.local:3128")  # without a scheme
     assert cp.upstream_proxy("https", "api.example") == ("proxy.local", 3128, {})
+    monkeypatch.setenv("HTTPS_PROXY", "user:p%40ss@[::1]:3128")  # without a scheme: credentials and IPv6 still parse
+    assert cp.upstream_proxy("https", "api.example") == (
+        "::1",
+        3128,
+        {"Proxy-Authorization": "Basic " + base64.b64encode(b"user:p@ss").decode()},
+    )
+    monkeypatch.setenv("HTTPS_PROXY", "//")  # no host at all
+    with pytest.raises(OSError, match="Unsupported http:// proxy for https"):
+        cp.upstream_proxy("https", "api.example")
     monkeypatch.setenv("HTTPS_PROXY", "http://user@proxy.local")  # default port, user without a password
     assert cp.upstream_proxy("https", "api.example") == (
         "proxy.local",
