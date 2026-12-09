@@ -116,3 +116,20 @@ def test_model_list_failed_at_start(base: str) -> None:
     late.catalog._retry_at = 0.0  # skip the one-minute pause between attempts
     call(late, "POST", "/v1/messages", msg())
     assert STATE["seen"][-1][0] == "/v1/messages", "C1 the model list failed at start: the native route comes back"
+
+
+def test_stream_error_text() -> None:
+    assert (str(cp.stream_error({"message": "boom", "code": 1})), str(cp.stream_error("overloaded"))) == (
+        "Copilot error in the stream: boom",
+        "Copilot error in the stream: overloaded",
+    )
+    assert isinstance(cp.stream_error({}), cp.UpstreamError)
+
+
+def test_request_the_translator_cannot_read(base: str) -> None:
+    p = start_proxy(base)
+    mark = len(STATE["seen"])
+    s, _, b = call(p, "POST", "/v1/messages", msg(CHAT, tools=5))
+    assert (s, "Invalid request" in b, len(seen_since(mark))) == (400, True, 0), (
+        "a request that cannot be translated is refused before anything goes to Copilot"
+    )
