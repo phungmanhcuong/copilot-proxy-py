@@ -1334,8 +1334,9 @@ def anthropic_flags(payload: dict[str, Any]) -> tuple[bool, bool]:
     def has_image(blocks: Any) -> bool:
         return any(b.get("type") == "image" for b in _dicts(blocks))
 
-    vision = any(has_image(m.get("content")) or any(has_image(b.get("content")) for b in _dicts(m.get("content"))
-                                                    if b.get("type") == "tool_result") for m in msgs)
+    # one pass over each message's blocks: an image, or a tool result that holds one
+    vision = any(b.get("type") == "image" or (b.get("type") == "tool_result" and has_image(b.get("content")))
+                 for m in msgs for b in _dicts(m.get("content")))
     return agent, vision
 
 
@@ -1862,8 +1863,12 @@ class Handler(BaseHTTPRequestHandler):
         tail = b""
         for block in up.blocks():
             self._chunk(block)
-            *lines, tail = (tail + block).split(b"\n")
-            scan(lines)
+            data = tail + block
+            if any(m in data for m in marks):
+                *lines, tail = data.split(b"\n")
+                scan(lines)
+            else:  # no line in it has a mark: keep only the unfinished last line
+                tail = data[data.rfind(b"\n") + 1:]
         scan([tail])
         self._end_chunks()
 
@@ -1930,7 +1935,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_json(self) -> dict[str, Any]:
         raw = self._read_body()
-        if raw.count(b",") + raw.count(b"[") + raw.count(b"{") > MAX_JSON_ITEMS:
+        # each item is one byte of the body, so only a body longer than the limit can have too many
+        if len(raw) > MAX_JSON_ITEMS and raw.count(b",") + raw.count(b"[") + raw.count(b"{") > MAX_JSON_ITEMS:
             raise Reject(413, f"Request body has more than {MAX_JSON_ITEMS} JSON items")
         try:
             body = json.loads(raw) if raw else {}
