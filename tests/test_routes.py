@@ -4,7 +4,24 @@ from __future__ import annotations
 
 import json
 
-from tests.helpers import CHAT, CHAT_SSE, NATIVE, NATIVE_SSE, STATE, USER, call, events, msg, start_proxy, tool_history
+import pytest
+
+from tests.helpers import (
+    CHAT,
+    CHAT_SSE,
+    DEAD,
+    NATIVE,
+    NATIVE_SSE,
+    STATE,
+    USER,
+    FakeTokens,
+    call,
+    captured_log,
+    events,
+    msg,
+    start_proxy,
+    tool_history,
+)
 
 
 def test_models_and_native_route(base: str) -> None:
@@ -138,3 +155,33 @@ def test_stats(base: str) -> None:
     ) == (200, 4, 1, 7 + 10 + 11, 90, 3 + 5 + 2, 500, ["native", "responses", "translate"], 11), (
         "P8 stats: tokens read from every route's answer"
     )
+
+
+def test_count_tokens_falls_back_to_the_estimate(base: str) -> None:
+    p = start_proxy(base)
+    count = {"model": NATIVE, "messages": [{"role": "user", "content": "x" * 370}]}
+    STATE["script"] = ["400"]
+    refused = call(p, "POST", "/v1/messages/count_tokens", count)
+    p.tm = FakeTokens(DEAD)  # Copilot cannot be reached any more
+    unreachable = call(p, "POST", "/v1/messages/count_tokens", count)
+    assert (refused[0], unreachable[0]) == (200, 200)
+    assert 100 < json.loads(refused[2])["input_tokens"] == json.loads(unreachable[2])["input_tokens"] < 120
+
+
+def test_a_bug_in_the_proxy_is_answered_with_500(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = start_proxy(base)
+
+    def broken(_requested: str) -> str:
+        raise RuntimeError("catalog broke")
+
+    monkeypatch.setattr(p.catalog, "resolve_model", broken)
+    with captured_log() as log:
+        s, _, b = call(p, "POST", "/v1/messages", msg())
+        openai = call(p, "POST", "/v1/chat/completions", {"model": CHAT, "messages": USER})
+    assert (s, json.loads(b)["error"]) == (
+        500,
+        {"type": "api_error", "message": "Proxy error: RuntimeError: catalog broke"},
+    )
+    assert (openai[0], json.loads(openai[2])["error"]["message"]) == (500, "Proxy error: RuntimeError: catalog broke")
+    assert "Traceback" in log.getvalue()  # the operator sees where it happened
+    assert call(p, "GET", "/health")[0] == 200

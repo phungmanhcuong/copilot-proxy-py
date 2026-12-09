@@ -8,7 +8,21 @@ from typing import Any
 import pytest
 
 import copilot_proxy as cp
-from tests.helpers import MODELS, NATIVE_SSE, STATE, USER, FakeTokens, call, catalog_for, msg, start_proxy, tool_history
+from tests.helpers import (
+    MODELS,
+    NATIVE_SSE,
+    STATE,
+    USER,
+    BrokenTokens,
+    FakeGitHub,
+    FakeTokens,
+    call,
+    captured_log,
+    catalog_for,
+    msg,
+    start_proxy,
+    tool_history,
+)
 
 HAIKU, SONNET, OPUS = "claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"
 NATIVE_ONLY = {"supported_endpoints": ["/v1/messages"]}
@@ -359,3 +373,61 @@ def test_account_without_55(base: str) -> None:
     ) == (400, True, True, True, False), (
         "D8 account without 5.5: Copilot's refusal comes back readable, with the way out"
     )
+
+
+class CountingTokens(FakeTokens):
+    """Counts the model list requests through the answers it lets http_json_request give."""
+
+    def __init__(self, base: str, monkeypatch: pytest.MonkeyPatch, *answers: tuple[int, dict[str, Any]]):
+        super().__init__(base)
+        self.github = FakeGitHub(*answers)
+        monkeypatch.setattr(cp, "http_json_request", self.github)
+
+
+def test_model_list_is_kept_when_a_later_fetch_fails(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    listed = (200, {"object": "list", "data": MODELS + ["junk", {"no": "id"}]})
+    tm = CountingTokens(base, monkeypatch, listed, (503, {"error": "down"}))
+    cat = cp.ModelCatalog(tm, any_model=True)
+    assert (cat.refresh(0.0), cat.chat_model_ids()) == (True, ["claude-sonnet-5.5", "gpt-test"])
+    with captured_log() as log:
+        assert cat.refresh(0.0) is True  # the fetch failed: the list from before is still served
+    assert "Cannot fetch Copilot models (503)" in log.getvalue()
+    assert cat.get_models_payload() == listed[1]
+    assert cat.refresh() is True
+    assert len(tm.github.calls) == 2  # fresh enough, and no new attempt during the pause after a failure
+
+
+def test_model_list_fetch_refreshes_the_token_on_401(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    tm = CountingTokens(base, monkeypatch, (401, {"error": "token expired"}), (200, {"data": MODELS}))
+    cat = cp.ModelCatalog(tm, any_model=True)
+    assert (cat.refresh(0.0), tm.refreshes, len(tm.github.calls)) == (True, 1, 2)
+    assert tm.github.calls[0][1] == f"{base}/models"
+
+
+def test_model_list_without_a_copilot_token(base: str) -> None:
+    cat = cp.ModelCatalog(BrokenTokens(base), any_model=True)
+    with captured_log() as log:
+        assert cat.refresh(0.0) is False
+    assert "token exchange failed" in log.getvalue()
+    assert cat.resolve_model("claude-sonnet-4-6-20260101") == "claude-sonnet-4.6"  # no list: the dotted name
+    assert cat.resolve_model("") == "claude-sonnet-5.5"
+    with pytest.raises(cp.UpstreamError, match="model list is not available"):
+        cat.get_models_payload()
+
+
+def test_newest_version_wins_when_the_preferred_model_is_not_listed(base: str) -> None:
+    ids = ("claude-opus-4.1", "claude-opus-4.10", "claude-opus-4.8", "claude-opus-4", "claude-sonnet-4.6")
+    STATE["models"] = [{"id": i, "capabilities": {"type": "chat"}} for i in ids]
+    cat = catalog_for(FakeTokens(base))
+    assert (cat.newest("opus"), cat.newest("haiku"), cat.resolve_model("claude-opus-5-5")) == (
+        "claude-opus-4.10",
+        None,
+        "claude-opus-4.10",
+    )
+    assert cat.resolve_model("claude-haiku-4-5") == "claude-sonnet-4.6"  # no haiku at all: the newest sonnet
+    assert (cat.max_output_tokens("claude-opus-4"), cat.supports("nope")) == (None, {})
+
+
+def test_small_model_option_takes_haiku_requests(base: str) -> None:
+    cat = cp.ModelCatalog(FakeTokens(base), small="gpt-test", any_model=True)
+    assert (cat.resolve_model("claude-haiku-4-5"), cat.small, cat.primary) == ("gpt-test", "gpt-test", None)

@@ -135,7 +135,7 @@ def test_main_runs_the_command_and_reports_errors_in_one_line(
     cp.main()
     assert "Copilot plan: business" in capsys.readouterr().out
 
-    def unreachable(self: cp.TokenManager) -> tuple[int, dict[str, Any]]:
+    def unreachable(_self: cp.TokenManager) -> tuple[int, dict[str, Any]]:
         raise cp.UpstreamError("Cannot reach https://api.github.com")
 
     monkeypatch.setattr(cp.TokenManager, "fetch_usage", unreachable)

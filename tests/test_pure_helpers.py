@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import copilot_proxy as cp
-from tests.helpers import USER, tool_history
+from tests.helpers import USER, captured_log, tool_history
 
 
 def test_retry_wait() -> None:
@@ -143,3 +143,47 @@ def test_https_proxy_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HTTPS_PROXY", "socks5://proxy.local:1080")
     with pytest.raises(OSError, match="only http:// proxies"):  # T25 socks refused
         cp.upstream_proxy("https", "api.example")
+
+
+def test_usage_log_that_cannot_be_written_still_counts(tmp_path: Path) -> None:
+    (tmp_path / "file").write_text("not a directory")
+    log = cp.UsageLog(str(tmp_path / "file" / "usage.jsonl"))
+    with captured_log() as text:
+        log.record(route="native", model="m", status=200, usage={"input_tokens": 5})
+    assert "usage log write failed" in text.getvalue()
+    assert (log.snapshot()["requests"], log.snapshot()["input_tokens"]) == (1, 5)
+    assert cp.UsageLog(None).snapshot()["requests"] == 0
+
+
+def test_number_settings_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    values = {}
+    for text in ("7", "0", "99", "many"):
+        monkeypatch.setenv("COPILOT_PROXY_TEST_NUMBER", text)
+        values[text] = cp._env_int("COPILOT_PROXY_TEST_NUMBER", 3, 1, 10)
+    monkeypatch.delenv("COPILOT_PROXY_TEST_NUMBER")
+    values["unset"] = cp._env_int("COPILOT_PROXY_TEST_NUMBER", 3, 1, 10)
+    assert values == {"7": 7, "0": 1, "99": 10, "many": 3, "unset": 3}
+
+
+def test_json_helpers() -> None:
+    assert cp._dumps({"a": "é"}) == '{"a":"é"}'.encode()
+    assert cp._dumps({"a": "x\ud83d"}) == b'{"a":"x\\ud83d"}'  # half an emoji: written as an escape
+    assert [cp._json_object(raw) for raw in (b'{"a":1}', b"[1]", b"{bad", b"", None, 5)] == [
+        {"a": 1},
+        {},
+        {},
+        {},
+        {},
+        {},
+    ]
+    assert (
+        cp._dicts([{"a": 1}, "x", None]),
+        cp._dicts("text"),
+        cp._dict_get({"a": 1}, "a"),
+        cp._dict_get(None, "a"),
+    ) == (
+        [{"a": 1}],
+        [],
+        {},
+        {},
+    )

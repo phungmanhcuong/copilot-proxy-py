@@ -146,3 +146,51 @@ def test_unix_socket_listener(base: str, short_tmp: Path) -> None:
     assert (r.status, answer, again.status, mode, path.exists()) == (200, "".join(NATIVE_SSE), 200, 0o600, False), (
         "S2 Unix socket: stream, second request on the same connection, mode 0600, file removed at stop"
     )
+
+
+def test_rate_limit_can_wait_instead_of_refusing(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits: list[float] = []
+    monkeypatch.setattr(cp.time, "sleep", waits.append)
+    guard = cp.RequestGuard(30.0, True, False)
+    assert [guard.check("POST /v1/messages"), guard.check("POST /v1/messages")] == [(True, None), (True, None)]
+    assert len(waits) == 1
+    assert 29 < waits[0] <= 30
+
+
+def test_manual_approval_without_a_terminal_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_terminal(_prompt: str = "") -> str:
+        raise EOFError
+
+    monkeypatch.setattr(builtins, "input", no_terminal)
+    assert cp.RequestGuard(None, False, True).check("POST /v1/messages") == (False, None)
+
+
+def unix_server(path: Path, base: str) -> Any:
+    tm = FakeTokens(base)
+    return cp.UnixProxyServer(str(path), tm, catalog_for(tm, load=False), cp.RequestGuard(None, False, False), False)
+
+
+@needs_unix_sockets
+def test_unix_socket_left_by_an_earlier_run_is_replaced(base: str, short_tmp: Path) -> None:
+    path = short_tmp / "p.sock"
+    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stale.bind(str(path))
+    stale.close()  # the file stays, nobody listens
+    srv = serve(unix_server(path, base))
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    stop(srv)
+    assert not path.exists()
+
+
+@needs_unix_sockets
+def test_unix_socket_in_use_or_not_a_socket_is_left_alone(base: str, short_tmp: Path) -> None:
+    path = short_tmp / "p.sock"
+    first = serve(unix_server(path, base))
+    with pytest.raises(SystemExit, match="Another proxy is already listening"):
+        unix_server(path, base)
+    assert path.exists()  # the running proxy keeps its socket
+    stop(first)
+    path.write_text("a file of the user")
+    with pytest.raises(SystemExit, match="exists and is not a socket; refusing to replace it"):
+        unix_server(path, base)
+    assert path.read_text() == "a file of the user"

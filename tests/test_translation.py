@@ -218,3 +218,74 @@ def test_stream_translation() -> None:
     odd = cp.StreamTranslator("m")
     fed = odd.feed({"choices": [{"delta": {"tool_calls": [{"index": None, "function": {"name": "f"}}, "junk"]}}]})
     assert (len(fed), len(odd.finalize()) > 0) == (1, True), "T8 stream: tool call without an index"
+
+
+def test_request_translation_of_images_and_tool_results() -> None:
+    url_image = {"type": "image", "source": {"type": "url", "url": "https://img.example/a.png"}}
+    req = {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "look"}, url_image]},
+            {"role": "assistant", "content": [{"type": "tool_use", "name": "shot", "input": '{"raw":1}'}]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "plain"},
+                    {"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": []},
+                    {"type": "tool_result", "tool_use_id": "t3", "content": ["a", {"type": "text", "text": "b"}]},
+                    {"type": "image", "source": {"type": "file", "file_id": "f1"}},
+                    {"type": "image", "source": "junk"},
+                ],
+            },
+        ],
+        "tools": ["junk", {"description": "no name"}, {"name": "shot", "type": "custom"}],
+        "tool_choice": {"type": "auto"},
+        "top_p": 0.5,
+    }
+    out, agent, vision = cp.anthropic_to_openai_request(req, "m")
+    call = out["messages"][1]["tool_calls"][0]
+    assert out["messages"][0] == {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image_url", "image_url": {"url": "https://img.example/a.png"}},
+        ],
+    }
+    assert (out["messages"][1]["content"], call["function"], call["id"].startswith("call_")) == (
+        None,
+        {"name": "shot", "arguments": '{"raw":1}'},
+        True,
+    )
+    assert out["messages"][2:] == [
+        {"role": "tool", "tool_call_id": "t1", "content": "plain"},
+        {"role": "tool", "tool_call_id": "t2", "content": "Error"},
+        {"role": "tool", "tool_call_id": "t3", "content": "a\nb"},
+    ]  # an image that is neither base64 nor a URL has no OpenAI form and is left out
+    assert (out["tool_choice"], [t["function"]["name"] for t in out["tools"]], out["top_p"]) == ("auto", ["shot"], 0.5)
+    assert (agent, vision) == (True, True)
+
+
+def test_usage_translation() -> None:
+    assert cp.openai_usage({}) == {}
+    assert cp.openai_usage({"prompt_tokens": 100, "completion_tokens": 5}) == {"input_tokens": 100, "output_tokens": 5}
+    assert cp.openai_usage(
+        {"input_tokens": 100, "output_tokens": 7, "input_tokens_details": {"cached_tokens": 60}}
+    ) == {"input_tokens": 40, "cache_read_input_tokens": 60, "output_tokens": 7}
+    assert cp.openai_usage({"input_tokens": "many"}) == {}
+    assert cp.anthropic_usage("junk") == {"input_tokens": 0, "output_tokens": 0}
+    assert [cp.map_finish_reason(r) for r in ("stop", "length", "function_call", "content_filter", None, "new")] == [
+        "end_turn",
+        "max_tokens",
+        "tool_use",
+        "end_turn",
+        "end_turn",
+        "end_turn",
+    ]
+
+
+def test_tool_arguments_in_a_response() -> None:
+    def arguments(raw: object) -> object:
+        calls = [{"id": "c", "function": {"name": "f", "arguments": raw}}]
+        answer = cp.openai_to_anthropic_response({"choices": [{"message": {"tool_calls": calls}}]}, "m")
+        return answer["content"][0]["input"]
+
+    assert [arguments(raw) for raw in ({"a": 1}, '{"a": 2}', "  ", None)] == [{"a": 1}, {"a": 2}, {}, {}]
