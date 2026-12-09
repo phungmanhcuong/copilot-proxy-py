@@ -1,7 +1,7 @@
 # Security
 
 This file says what the proxy protects, who can reach it, how to run it safely, what a scan of the code found, and how
-to check all of it yourself. The short list is in the [README](README.md#security).
+to check all of it yourself. Setting the proxy up is in [Getting started](docs/getting-started.md).
 
 ## What is at stake
 
@@ -204,14 +204,14 @@ What held at the scan, and is now checked on every run (`SC1` to `SC10`):
 - No token in the log at debug level.
 - An upstream with a self-signed certificate was refused and received nothing.
 
-Not covered by the scan: fuzzing beyond these probes, Windows and Linux, the `bwrap` line in the README, how each
+Not covered by the scan: fuzzing beyond these probes, Windows and Linux, the `bwrap` line in [Getting started](docs/getting-started.md#the-sandbox-setup), how each
 browser's own local-network rules treat requests to `127.0.0.1`, and the Copilot service itself.
 
 ## Check it yourself
 
 ```bash
 pip install -e '.[test]'
-pytest tests/test_security.py   # the 21 security checks; no network, login or quota needed
+pytest tests/test_security.py   # 20 tests with the 21 checks SC1-SC10 and H1-H11; no network, login or quota
 pytest                          # all tests
 pip install bandit && bandit copilot_proxy.py
 ```
@@ -249,7 +249,7 @@ None of these calls reaches Copilot.
   timeout) or send bodies up to the limits.
 - **Rare duplicate request.** If Copilot closes a kept connection at the moment a request is sent, the proxy sends
   that request once more on a new connection.
-- **Other platforms.** `--sandbox-self` is macOS only. The Linux `bwrap` line in the README is not tested.
+- **Other platforms.** `--sandbox-self` is macOS only. The Linux `bwrap` line in [Getting started](docs/getting-started.md#the-sandbox-setup) is not tested.
 
 ## Reporting a problem
 
