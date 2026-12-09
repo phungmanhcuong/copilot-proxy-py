@@ -41,6 +41,7 @@ lines.
 | `test_auth.py` | Token file, editor login, device flow, the cached and background-refreshed Copilot token |
 | `test_cli.py` | Where the GitHub token comes from, `start` and its banner, `auth`, `check-usage`, `--sandbox-self` |
 | `test_docs.py` | The docs match the code: links, the README example output, every option and variable, defaults, limits, quoted messages |
+| `test_fast_paths.py` | The shortcuts on the request path give the same results as the full work |
 
 The checks of the former `test_offline.py` keep their ids (`T1`, `P3`, `SC10`, ...) in the assertion messages.
 
