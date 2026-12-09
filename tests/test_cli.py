@@ -327,6 +327,97 @@ def test_banner_without_claude_code_settings(
     assert "context editing: tools (above 100000 input tokens" in out
 
 
+def test_banner_lines() -> None:
+    args = parse("start", "--context-edit", "off", "--mode", "translate", "--count-tokens", "estimate")
+    assert cp.route_summary(args, []) == (
+        "Messages route: translate (native /v1/messages models: none); count_tokens: estimate; context editing: off"
+    )
+    args = parse("start", "--context-edit", "both", "--usage-log", "u.jsonl")
+    line = cp.route_summary(args, ["a", "b"])
+    assert "native /v1/messages models: a, b)" in line
+    assert f"context editing: both (above {cp.CLEAR_TRIGGER} input tokens" in line
+    assert line.endswith("; usage log: u.jsonl")
+    assert [cp.client_key_summary(sock, auth) for sock, auth in ((None, "k"), ("/s", "k"), ("/s", None))] == [
+        "Client key: required",
+        "Client key: required",
+        "Client key: none (socket is mode 0600: only your user can connect)",
+    ]
+
+
+def test_models_line(base: str) -> None:
+    tm = FakeTokens(base)
+    assert cp.models_summary(catalog_for(tm), ["a", "b"]) == "Chat models (2): a, b"
+    with captured_log() as log:
+        line = cp.models_summary(catalog_for(tm, any_model=False), [])
+    assert line.startswith("Models: only claude-sonnet-5.5, claude-opus-5.5, claude-haiku-5.5 (every request")
+    assert "does not list claude-opus-5.5, claude-haiku-5.5" in log.getvalue()
+
+
+def test_claude_code_help_for_tcp_and_for_a_unix_socket(base: str, tmp_path: Path) -> None:
+    catalog = catalog_for(FakeTokens(base))
+    url = "http://127.0.0.1:4141"
+    run, settings = cp.claude_code_help(parse("start", "-c"), catalog, url, None, "k3y")
+    assert run.startswith("\nRun Claude Code in another terminal:\n  ANTHROPIC_BASE_URL=http://127.0.0.1:4141 ")
+    assert "ANTHROPIC_AUTH_TOKEN=k3y" in run and run.endswith(" claude")
+    assert settings.startswith("\nOr put this in .claude/settings.json (keep it out of git: it holds the proxy key):")
+    assert json.loads(settings.split(":\n", 1)[1])["env"]["ANTHROPIC_AUTH_TOKEN"] == "k3y"
+    args = parse("--token-file", str(tmp_path / "login" / "github_token"), "start", "-c", "--sandbox")
+    run, export, settings = cp.claude_code_help(args, catalog, "http://localhost", "/run/p.sock", None)
+    assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" in run
+    assert export.endswith(
+        "  export ANTHROPIC_UNIX_SOCKET=/run/p.sock ANTHROPIC_BASE_URL=http://localhost ANTHROPIC_AUTH_TOKEN=dummy"
+    )
+    assert settings.startswith("\nand put this in .claude/settings.json:\n")
+    written = json.loads(settings.split(":\n", 1)[1])
+    assert written["sandbox"]["enabled"] is True
+    assert "ANTHROPIC_BASE_URL" not in written["env"]
+
+
+def test_start_checks_before_anything_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    cp.check_start_args(parse("start"))
+    monkeypatch.delattr(cp.socketserver, "UnixStreamServer", raising=False)
+    with pytest.raises(SystemExit, match="--unix-socket is not available on this platform"):
+        cp.check_start_args(parse("start", "--unix-socket", "/run/p.sock"))
+
+
+def test_build_server_on_every_interface_warns(base: str) -> None:
+    tm = FakeTokens(base)
+    args = parse("start", "-H", "0.0.0.0", "-p", "0", "--auth-token", "k", "--context-edit", "off", "--mode", "native")
+    with captured_log() as log:
+        server, sock, url = cp.build_server(args, tm, catalog_for(tm), cp.RequestGuard(None, False, False), "k")
+    try:
+        assert (sock, url, server.check_host, server.auth_token) == (None, "http://0.0.0.0:0", False, "k")
+        assert (server.context_edit, server.mode, server.count_mode) == ("off", "native", "auto")
+        assert "Bound to 0.0.0.0: any Host is accepted" in log.getvalue()
+    finally:
+        server.server_close()
+
+
+def test_tcp_server_base_url_for_ipv6(base: str) -> None:
+    tm = FakeTokens(base)
+    guard = cp.RequestGuard(None, False, False)
+    try:
+        server, url = cp.tcp_server(parse("start", "-H", "::1", "-p", "0"), tm, catalog_for(tm), guard, None)
+    except SystemExit:
+        pytest.skip("no IPv6 loopback on this machine")
+    server.server_close()
+    assert url == "http://[::1]:0"
+
+
+def test_start_with_sandbox_self_goes_through_the_sandbox_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[argparse.Namespace] = []
+
+    def stop_here(args: argparse.Namespace) -> None:
+        seen.append(args)
+        raise SystemExit("stopped by the test")
+
+    monkeypatch.setattr(cp, "reexec_sandboxed", stop_here)
+    args = parse("start", "--sandbox-self")
+    with pytest.raises(SystemExit, match="stopped by the test"):
+        cp.cmd_start(args)
+    assert seen == [args]
+
+
 def test_claude_code_env_with_forced_models(base: str) -> None:
     catalog = catalog_for(FakeTokens(base))
     env = cp.claude_code_env("http://127.0.0.1:4141", catalog, "gpt-test", "gpt-test", subagent="claude-sonnet-5.5")

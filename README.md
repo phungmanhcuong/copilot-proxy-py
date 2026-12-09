@@ -319,8 +319,8 @@ pytest                     # all tests
 pytest tests/test_security.py -k "host or key"   # one file, or the tests whose name matches
 pytest --cov=copilot_proxy --cov-report=term-missing
 ```
-161 tests in `tests/` run against a fake Copilot upstream on 127.0.0.1 (`tests/helpers.py`). They need no network,
-login or Copilot quota, run on Python 3.9 and later (checked on 3.9 and 3.13), and cover 98 % of the lines of
+176 tests in `tests/` run against a fake Copilot upstream on 127.0.0.1 (`tests/helpers.py`). They need no network,
+login or Copilot quota, run on Python 3.9 and later (checked on 3.9 and 3.13), and cover 99 % of the lines of
 `copilot_proxy.py`. The Sonar workflow runs them on every push and pull request. The 119 checks of the former
 `test_offline.py` are all there, each with its id (`T1`, `P3`, `SC10`, ...) in the assertion message.
 
@@ -328,16 +328,16 @@ login or Copilot quota, run on Python 3.9 and later (checked on 3.9 and 3.13), a
 |---|---|---|
 | `test_translation.py` | 6 | Request, response and stream translation between the Anthropic and OpenAI formats |
 | `test_models.py` | 17 | Model catalog and mapping, fit to the model, default mode with and without the Claude 5.5 models |
-| `test_context_edit.py` | 6 | Context editing: the edits that are added, and Copilot refusing them |
+| `test_context_edit.py` | 8 | Context editing: the edits that are added, and Copilot refusing them |
 | `test_pure_helpers.py` | 11 | Retry wait, host names, token estimate, initiator and vision flags, usage log, token file |
 | `test_routes.py` | 10 | Native, translated and OpenAI routes, count_tokens, stats, health |
-| `test_bad_requests.py` | 7 | Malformed requests, request framing, Host / Origin / client key |
-| `test_upstream_errors.py` | 10 | Copilot errors, retries, fallback, unreachable upstream |
+| `test_bad_requests.py` | 11 | Malformed requests, request framing, Host / Origin / client key |
+| `test_upstream_errors.py` | 12 | Copilot errors, retries, fallback, unreachable upstream |
 | `test_connections.py` | 13 | Rate limit, manual approval, connection reuse, IPv6 and Unix-socket listeners |
 | `test_upstream_link.py` | 12 | JSON requests to GitHub, HTTP(S)_PROXY and the CONNECT tunnel, the connection pool |
 | `test_security.py` | 20 | The security scan: 10 controls that held and 11 findings (log and prompt text, timeouts, limits, `/token`, API address) |
 | `test_auth.py` | 24 | Token file, editor login, device flow, the cached and background-refreshed Copilot token |
-| `test_cli.py` | 25 | Where the GitHub token comes from, `start` and its banner, `auth`, `check-usage`, `--sandbox-self` |
+| `test_cli.py` | 32 | Where the GitHub token comes from, `start` and its banner, `auth`, `check-usage`, `--sandbox-self` |
 
 ## License
 MIT. See `LICENSE`.

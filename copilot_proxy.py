@@ -1546,6 +1546,19 @@ class Reject(Exception):
         self.status, self.message, self.headers, self.close = status, message, headers, close
 
 
+def bad_body(status: int, message: str) -> Reject:
+    """A request body that cannot be framed or is too large: answered, then the connection is closed."""
+    return Reject(status, message, close=True)
+
+
+def chunk_size(line: bytes) -> int:
+    """The size of the next chunk of a chunked request body, from its size line."""
+    field = line.split(b";")[0].strip()  # the chunk size in hex; chunk extensions are ignored
+    if not line.endswith(b"\r\n") or not field or not all(c in b"0123456789abcdefABCDEF" for c in field):
+        raise bad_body(400, "Malformed chunked body")
+    return int(field, 16)
+
+
 def check_messages_request(payload: dict[str, Any]) -> None:
     """The fields the proxy itself reads must have the right type; the rest is for Copilot to judge."""
     msgs = payload.get("messages")
@@ -1558,6 +1571,12 @@ def check_messages_request(payload: dict[str, Any]) -> None:
         payload["max_tokens"] = mt = int(mt)
     if mt is not None and (isinstance(mt, bool) or not isinstance(mt, int) or mt < 1):
         raise Reject(400, "max_tokens: must be a positive integer")
+
+
+def stream_error(error: Any) -> UpstreamError:
+    """The `error` value of a chunk in Copilot's /chat/completions stream, as the failure of the request."""
+    return UpstreamError("Copilot error in the stream: "
+                         + str(error.get("message") if isinstance(error, dict) else error))
 
 
 class _ProxyConfig:
@@ -1859,49 +1878,55 @@ class Handler(BaseHTTPRequestHandler):
             raise Reject(408, f"No request data for {CLIENT_TIMEOUT} s", close=True) from None
 
     def _read_framed(self) -> bytes:
-        def bad(status: int, message: str) -> Reject:
-            return Reject(status, message, close=True)
-
+        """Decides how the body is framed, then reads it: _read_chunked or _read_sized."""
         codings = [t.strip().lower() for h in (self.headers.get_all("Transfer-Encoding") or []) for t in h.split(",")]
         lengths = {v.strip() for v in (self.headers.get_all("Content-Length") or [])}
         if codings and codings[-1] != "chunked":
-            raise bad(400, "Unsupported Transfer-Encoding")
+            raise bad_body(400, "Unsupported Transfer-Encoding")
         if codings and lengths:  # two ways to find the end of the body: a server in front could pick the other
-            raise bad(400, "Content-Length and Transfer-Encoding together")
-        if not codings:
-            if not lengths:
-                return b""
-            value = lengths.pop()
-            if lengths or not (value.isascii() and value.isdigit()):  # two different values, or not a number
-                raise bad(400, "Bad Content-Length")
-            if int(value) > MAX_BODY:
-                raise bad(413, f"Request body over {MAX_BODY} bytes")
-            raw = self.rfile.read(int(value))
-            if len(raw) != int(value):
-                raise bad(400, "Truncated request body")
-            return raw
+            raise bad_body(400, "Content-Length and Transfer-Encoding together")
+        if codings:
+            return self._read_chunked()
+        return self._read_sized(lengths)
+
+    def _read_sized(self, lengths: set[str]) -> bytes:
+        """A body of Content-Length bytes; `lengths` holds the distinct values of that header (none: no body)."""
+        if not lengths:
+            return b""
+        value = lengths.pop()
+        if lengths or not (value.isascii() and value.isdigit()):  # two different values, or not a number
+            raise bad_body(400, "Bad Content-Length")
+        if int(value) > MAX_BODY:
+            raise bad_body(413, f"Request body over {MAX_BODY} bytes")
+        raw = self.rfile.read(int(value))
+        if len(raw) != int(value):
+            raise bad_body(400, "Truncated request body")
+        return raw
+
+    def _read_chunked(self) -> bytes:
+        """A body sent with Transfer-Encoding: chunked, then its trailers."""
         parts, total = [], 0
         while True:
-            line = self.rfile.readline(1024)
-            field = line.split(b";")[0].strip()  # the chunk size in hex; chunk extensions are ignored
-            if not line.endswith(b"\r\n") or not field or not all(c in b"0123456789abcdefABCDEF" for c in field):
-                raise bad(400, "Malformed chunked body")
-            size = int(field, 16)
+            size = chunk_size(self.rfile.readline(1024))
             if size == 0:
                 break
             total += size
             if total > MAX_BODY:
-                raise bad(413, f"Request body over {MAX_BODY} bytes")
+                raise bad_body(413, f"Request body over {MAX_BODY} bytes")
             data = self.rfile.read(size)
             if len(data) != size or self.rfile.readline(8) != b"\r\n":
-                raise bad(400, "Truncated chunked body")
+                raise bad_body(400, "Truncated chunked body")
             parts.append(data)
+        self._skip_trailers()
+        return b"".join(parts)
+
+    def _skip_trailers(self) -> None:
+        """Read past the trailer lines that may follow the last chunk."""
         for _ in range(64):  # trailers, bounded
             if self.rfile.readline(1024) in (b"\r\n", b""):
                 break
         else:
             self.close_connection = True  # unread trailers: do not reuse the connection
-        return b"".join(parts)
 
     def _read_json(self) -> dict[str, Any]:
         raw = self._read_body()
@@ -2041,6 +2066,18 @@ class Handler(BaseHTTPRequestHandler):
         LOG.info("messages(native): %s -> %s stream=%s initiator=%s vision=%s msgs=%d tools=%d", requested, model,
                  stream, "agent" if agent else "user", vision, len(body["messages"]), len(body.get("tools") or []))
         log = dict(route="native", model=model, stream=stream, initiator="agent" if agent else "user")
+        up = self._native_post(body, (agent, vision), client_headers, log)
+        if up.status != 200 or not stream:
+            return self._native_whole(up, log, started)
+        self._native_stream(up, log, started)
+        return True
+
+    def _native_post(self, body: dict[str, Any], flags: tuple[bool, bool], client_headers: dict[str, str],
+                     log: dict[str, Any]) -> UpstreamResponse:
+        """POST the request to Copilot's /v1/messages, with the proxy's context editing added when it is on for
+        this model. If Copilot refuses the added edit, the client's own request goes out once more without it."""
+        srv, model = self.server, body["model"]
+        agent, vision = flags
         headers = dict(client_headers)
         own_cm = body.get("context_management")
         if own_cm is not None:
@@ -2057,35 +2094,44 @@ class Handler(BaseHTTPRequestHandler):
             # send the client's own request once more, as it would have gone without the proxy's edit; stop
             # adding the edit for this model only when Copilot says the strategy is unsupported (the same
             # recovery Claude Code uses)
-            refusal = up.body()
-            LOG.warning("Copilot rejected the added context_management for %s (%s); resending without it",
-                        model, refusal[:200])
-            if any(s in refusal.lower() for s in (b"does not support", b"not supported", b"unsupported")):
-                srv.no_context_edit.add(model)
-            if own_cm is None:
-                del body["context_management"]
-            else:
-                body["context_management"] = own_cm
+            self._drop_context_edit(body, own_cm, up.body())
             log["context_edit"] = "rejected"
             up = self._copilot("/v1/messages", body, agent, vision, client_headers)
+        return up
 
-        if up.status != 200 or not stream:
-            raw = up.body()
-            if up.status != 200:
-                LOG.warning("Copilot native error %d: %s", up.status, raw[:500])
-                if srv.mode == "auto" and _route_unsupported(up.status, raw):
-                    # only when the endpoint/model itself is refused; a real 400 (context too long, bad
-                    # request) goes back to Claude Code instead of re-sending the whole prompt elsewhere
-                    LOG.warning("Native route not available (%d); falling back to the translated route", up.status)
-                    return False
-            answer = _json_object(raw)
-            if cleared_input_tokens(answer):
-                log["cleared_input_tokens"] = cleared_input_tokens(answer)
-            self._record(log, started, up.status, _dict_get(answer, "usage"))
-            self._send_raw(up.status, raw, up.header("Content-Type", JSON_TYPE),
-                           self._passthrough_headers(up) if up.status != 200 else None)
-            return True
+    def _drop_context_edit(self, body: dict[str, Any], own_cm: Any, refusal: bytes) -> None:
+        """Take the proxy's context editing out of `body` again, leaving what the client sent (`own_cm`)."""
+        model = body["model"]
+        LOG.warning("Copilot rejected the added context_management for %s (%s); resending without it",
+                    model, refusal[:200])
+        if any(s in refusal.lower() for s in (b"does not support", b"not supported", b"unsupported")):
+            self.server.no_context_edit.add(model)
+        if own_cm is None:
+            del body["context_management"]
+        else:
+            body["context_management"] = own_cm
 
+    def _native_whole(self, up: UpstreamResponse, log: dict[str, Any], started: float) -> bool:
+        """Pass on an answer that is not a stream (a whole message, or an error). Returns False, with nothing
+        sent to the client, when Copilot refuses the route itself in auto mode."""
+        raw = up.body()
+        if up.status != 200:
+            LOG.warning("Copilot native error %d: %s", up.status, raw[:500])
+            if self.server.mode == "auto" and _route_unsupported(up.status, raw):
+                # only when the endpoint/model itself is refused; a real 400 (context too long, bad
+                # request) goes back to Claude Code instead of re-sending the whole prompt elsewhere
+                LOG.warning("Native route not available (%d); falling back to the translated route", up.status)
+                return False
+        answer = _json_object(raw)
+        if cleared_input_tokens(answer):
+            log["cleared_input_tokens"] = cleared_input_tokens(answer)
+        self._record(log, started, up.status, _dict_get(answer, "usage"))
+        self._send_raw(up.status, raw, up.header("Content-Type", JSON_TYPE),
+                       self._passthrough_headers(up) if up.status != 200 else None)
+        return True
+
+    def _native_stream(self, up: UpstreamResponse, log: dict[str, Any], started: float) -> None:
+        """Forward Copilot's Anthropic SSE stream unchanged and record the token counts seen in it."""
         usage: dict[str, int] = {}
 
         def scan(ev: dict[str, Any]) -> None:
@@ -2096,7 +2142,6 @@ class Handler(BaseHTTPRequestHandler):
 
         self._relay(up, scan, (b'"usage"', b'"context_management"'))
         self._record(log, started, 200, usage)
-        return True
 
     def _messages_translated(self, payload: dict[str, Any], requested: str, model: str, stream: bool) -> None:
         """Send the request as /chat/completions and translate the answer back, streamed or whole."""
@@ -2113,26 +2158,38 @@ class Handler(BaseHTTPRequestHandler):
         if up.status != 200:
             LOG.warning("Copilot error %d: %s", up.status, up.body()[:500])
             self._record(log, started, up.status)
-            message, code = upstream_error(up.body())
-            cat = self.server.catalog
-            if code:
-                message += f" ({code})"
-            if code == "model_not_supported" and cat.only:
-                listed = [m for m in cat.chat_model_ids() if m.startswith("claude")]
-                message += (f" This Copilot account does not serve {model}"
-                            + (f"; it lists {', '.join(listed)}" if listed else "")
-                            + ". Start the proxy with --any-model to use the models the account has.")
-            raise Reject(up.status, message, self._passthrough_headers(up))
-        if not stream:
-            try:
-                out = openai_to_anthropic_response(json.loads(up.body()), requested or model)
-            except (ValueError, TypeError, AttributeError) as exc:
-                raise UpstreamError(f"Copilot's answer could not be read: {exc}") from None
-            self._record(log, started, 200, out["usage"])
-            self._send_json(200, out)
-            return
+            raise self._translated_reject(up, model)
+        if stream:
+            self._translated_stream(up, requested or model, log, started)
+        else:
+            self._translated_whole(up, requested or model, log, started)
 
-        tr = StreamTranslator(requested or model)
+    def _translated_reject(self, up: UpstreamResponse, model: str) -> Reject:
+        """Copilot's error on /chat/completions as the answer for the client, with a hint when the account
+        does not have the model."""
+        message, code = upstream_error(up.body())
+        cat = self.server.catalog
+        if code:
+            message += f" ({code})"
+        if code == "model_not_supported" and cat.only:
+            listed = [m for m in cat.chat_model_ids() if m.startswith("claude")]
+            message += (f" This Copilot account does not serve {model}"
+                        + (f"; it lists {', '.join(listed)}" if listed else "")
+                        + ". Start the proxy with --any-model to use the models the account has.")
+        return Reject(up.status, message, self._passthrough_headers(up))
+
+    def _translated_whole(self, up: UpstreamResponse, model: str, log: dict[str, Any], started: float) -> None:
+        """Translate a whole /chat/completions answer to an Anthropic message. `model`: the name the client used."""
+        try:
+            out = openai_to_anthropic_response(json.loads(up.body()), model)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise UpstreamError(f"Copilot's answer could not be read: {exc}") from None
+        self._record(log, started, 200, out["usage"])
+        self._send_json(200, out)
+
+    def _translated_stream(self, up: UpstreamResponse, model: str, log: dict[str, Any], started: float) -> None:
+        """Translate a /chat/completions stream to Anthropic SSE events. `model`: the name the client used."""
+        tr = StreamTranslator(model)
         self._begin_sse()
         done = False
         for line in up.lines():  # read to the end even after [DONE], so the connection can be used again
@@ -2144,9 +2201,7 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             chunk = _json_object(data)
             if chunk.get("error"):
-                error = chunk["error"]
-                raise UpstreamError("Copilot error in the stream: "
-                                    + str(error.get("message") if isinstance(error, dict) else error))
+                raise stream_error(chunk["error"])
             self._chunk(b"".join(tr.feed(chunk)))
         if not (done or tr.finish_seen):
             raise UpstreamError("Copilot closed the stream before the answer was complete")
@@ -2438,6 +2493,57 @@ def cmd_check_usage(args: argparse.Namespace) -> None:
         print(json.dumps(data, indent=2))
 
 
+def route_summary(args: argparse.Namespace, native: list[str]) -> str:
+    """The banner line on how requests are routed. `native`: the models with Copilot's own /v1/messages."""
+    return (f"Messages route: {args.mode} (native /v1/messages models: {', '.join(native) or 'none'}); "
+            f"count_tokens: {args.count_tokens}; context editing: {args.context_edit}"
+            + (f" (above {CLEAR_TRIGGER} input tokens, clear old tool results in steps of {CLEAR_STEP}, "
+               f"keep at least {CLEAR_KEEP})"
+               if args.context_edit in ("tools", "both") else "")
+            + (f"; usage log: {args.usage_log}" if args.usage_log else ""))
+
+
+def client_key_summary(sock: Optional[str], auth: Optional[str]) -> str:
+    """The banner line on who can use the proxy."""
+    return "Client key: " + ("required" if auth else "none (socket is mode 0600: only your user can connect)" if sock
+                             else "none (any local process can use this proxy; see --auth-token)")
+
+
+def models_summary(catalog: ModelCatalog, ids: list[str]) -> str:
+    """The banner line on the models served; warns when the account lacks one of the enabled models."""
+    if not catalog.only:
+        return f"Chat models ({len(ids)}): {', '.join(ids)}"
+    if catalog.missing():
+        LOG.warning("This Copilot account does not list %s: requests for it will fail (model_not_supported). "
+                    "--any-model uses the models the account has.", ", ".join(catalog.missing()))
+    return (f"Models: only {', '.join(catalog.only.values())} (every request maps to one of these by family; "
+            "--any-model for the full catalog)")
+
+
+def claude_code_help(args: argparse.Namespace, catalog: ModelCatalog, base: str, sock: Optional[str],
+                     auth: Optional[str]) -> list[str]:
+    """What -c prints, one entry per print: the command line that starts Claude Code on this proxy and the
+    same settings for .claude/settings.json (with --sandbox, also the sandbox block)."""
+    env = claude_code_env(base, catalog, args.model, args.small_model, args.subagent_model, sock, auth)
+    if args.sandbox:
+        env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
+    out = ["\nRun Claude Code in another terminal:\n  " + " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+           + " claude"]
+    # Measured with Claude Code 2.1.330: the socket and its connection settings must be in the shell
+    # environment; from settings.json "env" they apply too late (connection refused / TLS on the socket)
+    shell_only = ("ANTHROPIC_UNIX_SOCKET", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN") if sock else ()
+    settings: dict[str, Any] = {"env": {k: v for k, v in env.items() if k not in shell_only}}
+    if args.sandbox:
+        settings.update(sandbox_settings(args))
+    if sock:
+        out.append("\nOr export these in the shell (they do not work from settings.json):\n  export "
+                   + " ".join(f"{k}={shlex.quote(env[k])}" for k in shell_only))
+    out.append(("\nand put this in" if sock else "\nOr put this in") + " .claude/settings.json"
+               + (" (keep it out of git: it holds the proxy key)" if auth and not sock else "")
+               + ":\n" + json.dumps(settings, indent=2))
+    return out
+
+
 def print_banner(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatalog, base: str,
                  sock: Optional[str], auth: Optional[str]) -> None:
     """What the proxy listens on and how it is set up; with -c, the Claude Code settings to use it."""
@@ -2446,51 +2552,62 @@ def print_banner(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatal
     via = upstream_proxy("https", urllib.parse.urlsplit(tm.api_base_url).hostname or "")
     print(f"Upstream: {tm.api_base_url}" + (f" via HTTP proxy {via[0]}:{via[1]}" if via else ""))
     ids = catalog.chat_model_ids()
-    native = [m for m in ids if catalog.supports_endpoint(m, "/v1/messages")]
-    print(f"Messages route: {args.mode} (native /v1/messages models: {', '.join(native) or 'none'}); "
-          f"count_tokens: {args.count_tokens}; context editing: {args.context_edit}"
-          + (f" (above {CLEAR_TRIGGER} input tokens, clear old tool results in steps of {CLEAR_STEP}, "
-             f"keep at least {CLEAR_KEEP})"
-             if args.context_edit in ("tools", "both") else "")
-          + (f"; usage log: {args.usage_log}" if args.usage_log else ""))
-    print("Client key: " + ("required" if auth else "none (socket is mode 0600: only your user can connect)" if sock
-                            else "none (any local process can use this proxy; see --auth-token)"))
-    if catalog.only:
-        print(f"Models: only {', '.join(catalog.only.values())} (every request maps to one of these by family; "
-              "--any-model for the full catalog)")
-        if catalog.missing():
-            LOG.warning("This Copilot account does not list %s: requests for it will fail (model_not_supported). "
-                        "--any-model uses the models the account has.", ", ".join(catalog.missing()))
-    else:
-        print(f"Chat models ({len(ids)}): {', '.join(ids)}")
+    print(route_summary(args, [m for m in ids if catalog.supports_endpoint(m, "/v1/messages")]))
+    print(client_key_summary(sock, auth))
+    print(models_summary(catalog, ids))
     if args.claude_code:
-        env = claude_code_env(base, catalog, args.model, args.small_model, args.subagent_model, sock, auth)
-        if args.sandbox:
-            env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
-        print("\nRun Claude Code in another terminal:\n  " + " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
-              + " claude")
-        # Measured with Claude Code 2.1.330: the socket and its connection settings must be in the shell
-        # environment; from settings.json "env" they apply too late (connection refused / TLS on the socket)
-        shell_only = ("ANTHROPIC_UNIX_SOCKET", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN") if sock else ()
-        settings: dict[str, Any] = {"env": {k: v for k, v in env.items() if k not in shell_only}}
-        if args.sandbox:
-            settings.update(sandbox_settings(args))
-        if sock:
-            print("\nOr export these in the shell (they do not work from settings.json):\n  export "
-                  + " ".join(f"{k}={shlex.quote(env[k])}" for k in shell_only))
-        print(("\nand put this in" if sock else "\nOr put this in") + " .claude/settings.json"
-              + (" (keep it out of git: it holds the proxy key)" if auth and not sock else "")
-              + ":\n" + json.dumps(settings, indent=2))
+        for text in claude_code_help(args, catalog, base, sock, auth):
+            print(text)
     elif auth:
         print("\nClient key (send as Authorization: Bearer or x-api-key):", auth)
     print("\nCtrl+C to stop.\n", flush=True)
 
 
-def cmd_start(args: argparse.Namespace) -> None:
+def check_start_args(args: argparse.Namespace) -> None:
+    """What argparse cannot check for `start`: a value from the environment, a platform without Unix sockets."""
     if args.context_edit not in CONTEXT_EDIT_MODES:  # an env default is not checked by argparse
         raise SystemExit(f"--context-edit / COPILOT_PROXY_CONTEXT_EDIT must be one of {', '.join(CONTEXT_EDIT_MODES)}")
     if args.unix_socket and not hasattr(socketserver, "UnixStreamServer"):
         raise SystemExit("--unix-socket is not available on this platform")
+
+
+def tcp_server(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatalog, guard: RequestGuard,
+               auth: Optional[str], **kw: Any) -> tuple[ProxyServer, str]:
+    """The proxy on --host/--port and its base URL. `kw`: mode, count_mode and usage for ProxyServer."""
+    if not auth and not is_loopback(args.host):
+        raise SystemExit(f"copilot_proxy: refusing to listen on {args.host} without a client key: everyone who "
+                         "can reach the port could use your Copilot account. Add --auth-token auto.")
+    try:
+        server = ProxyServer((args.host, args.port), tm, catalog, guard, args.show_token, **kw)
+    except OSError as exc:
+        raise SystemExit(f"copilot_proxy: cannot listen on {args.host}:{args.port}: {exc}")
+    shown = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
+    return server, f"http://{shown}:{args.port}"
+
+
+def build_server(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatalog, guard: RequestGuard,
+                 auth: Optional[str]) -> tuple[Any, Optional[str], str]:
+    """The listening server set up from the `start` options: (server, Unix socket path or None, base URL)."""
+    kw = dict(mode=args.mode, count_mode=args.count_tokens, usage=UsageLog(args.usage_log))
+    sock: Optional[str] = None
+    if args.unix_socket:
+        server: Any = UnixProxyServer(args.unix_socket, tm, catalog, guard, args.show_token, **kw)
+        sock = str(server.socket_path)
+        base = "http://localhost"
+    else:
+        server, base = tcp_server(args, tm, catalog, guard, auth, **kw)
+    server.cors_origins = set(args.cors_origin or [])
+    server.allowed_hosts |= {h for h in (host_name(a) for a in (args.allow_host or [])) if h}
+    server.auth_token = auth
+    server.context_edit = args.context_edit
+    if not server.check_host and not sock:
+        LOG.warning("Bound to %s: any Host is accepted; the client key is all that protects your Copilot account",
+                    args.host)
+    return server, sock, base
+
+
+def cmd_start(args: argparse.Namespace) -> None:
+    check_start_args(args)
     if args.sandbox_self:
         reexec_sandboxed(args)  # does not return unless already inside the sandbox
     elif os.environ.get("COPILOT_PROXY_SANDBOXED") == "1" and not _home_unreadable():
@@ -2501,29 +2618,7 @@ def cmd_start(args: argparse.Namespace) -> None:
     catalog = ModelCatalog(tm, primary=args.model, small=args.small_model, any_model=args.any_model)
     catalog.refresh(0.0)  # a failure is logged; the list is fetched again when a request needs it
     guard = RequestGuard(args.rate_limit, args.wait, args.manual)
-    kw = dict(mode=args.mode, count_mode=args.count_tokens, usage=UsageLog(args.usage_log))
-    if args.unix_socket:
-        server: Any = UnixProxyServer(args.unix_socket, tm, catalog, guard, args.show_token, **kw)
-        sock: Optional[str] = str(server.socket_path)
-        base = "http://localhost"
-    else:
-        if not auth and not is_loopback(args.host):
-            raise SystemExit(f"copilot_proxy: refusing to listen on {args.host} without a client key: everyone who "
-                             "can reach the port could use your Copilot account. Add --auth-token auto.")
-        try:
-            server = ProxyServer((args.host, args.port), tm, catalog, guard, args.show_token, **kw)
-        except OSError as exc:
-            raise SystemExit(f"copilot_proxy: cannot listen on {args.host}:{args.port}: {exc}")
-        sock = None
-        shown = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
-        base = f"http://{shown}:{args.port}"
-    server.cors_origins = set(args.cors_origin or [])
-    server.allowed_hosts |= {h for h in (host_name(a) for a in (args.allow_host or [])) if h}
-    server.auth_token = auth
-    server.context_edit = args.context_edit
-    if not server.check_host and not sock:
-        LOG.warning("Bound to %s: any Host is accepted; the client key is all that protects your Copilot account",
-                    args.host)
+    server, sock, base = build_server(args, tm, catalog, guard, auth)
     print_banner(args, tm, catalog, base, sock, auth)
 
     def on_term(signum: int, frame: Any) -> None:

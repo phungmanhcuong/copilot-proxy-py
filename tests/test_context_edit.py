@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 import copilot_proxy as cp
+from tests import helpers
 from tests.helpers import STATE, call, msg, seen_since, start_proxy, tool_history
 
 
@@ -101,3 +102,25 @@ def test_model_does_not_support_the_edit(base: str) -> None:
     assert (s, "context_management" in STATE["seen"][-1][1]) == (200, False), (
         "X3 the model does not support it: not added again for that model"
     )
+
+
+def test_refused_edit_leaves_the_clients_own_edit(base: str) -> None:
+    p = start_proxy(base)
+    p.context_edit = "tools"
+    own = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+    STATE["script"], mark = ["cm-refused"], len(STATE["seen"])
+    s, _, _ = call(p, "POST", "/v1/messages", msg(messages=tool_history(13), context_management=own))
+    first, again = (x[1]["context_management"] for x in seen_since(mark))
+    assert (s, [e["type"] for e in first["edits"]], again) == (
+        200,
+        ["clear_thinking_20251015", "clear_tool_uses_20250919"],
+        own,
+    ), "Copilot refuses the added edit: the second request carries only the client's own context_management"
+
+
+def test_cleared_tokens_of_a_whole_answer_are_recorded(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    applied = {"applied_edits": [{"type": "clear_tool_uses_20250919", "cleared_input_tokens": 700}]}
+    monkeypatch.setattr(helpers, "NATIVE_ANSWER", {**helpers.NATIVE_ANSWER, "context_management": applied})
+    p = start_proxy(base)
+    assert call(p, "POST", "/v1/messages", msg())[0] == 200
+    assert p.usage.snapshot()["cleared_input_tokens"] == 700
