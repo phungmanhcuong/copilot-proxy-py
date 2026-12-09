@@ -19,7 +19,7 @@ BASIC = "Basic " + base64.b64encode(b"user:p@ss").decode()
 
 
 class Recorder(socketserver.ThreadingTCPServer):
-    """A TCP server that keeps the first bytes of every connection, answers with `reply` and closes."""
+    """A TCP server that keeps the request of every connection, answers with `reply` and closes."""
 
     allow_reuse_address = True
     daemon_threads = True
@@ -35,9 +35,21 @@ class Recorder(socketserver.ThreadingTCPServer):
 
 class RecorderHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
-        self.server.received.append(self.request.recv(65536))
+        self.server.received.append(self.read_request())
         if self.server.reply:
             self.request.sendall(self.server.reply)
+
+    def read_request(self) -> bytes:
+        """The whole request: head and Content-Length body. http.client sends the two separately, and closing
+        with the body unread would reset the connection instead of ending it."""
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += self.request.recv(65536)
+        head, _, body = data.partition(b"\r\n\r\n")
+        lengths = [line.split(b":")[1] for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")]
+        while len(body) < int(lengths[0] if lengths else 0):
+            body += self.request.recv(65536)
+        return head + b"\r\n\r\n" + body
 
 
 def test_json_request_answers(base: str) -> None:
@@ -132,7 +144,7 @@ def test_an_answerless_new_connection_is_an_error_not_a_retry() -> None:
     hangs_up = serve(Recorder())
     with pytest.raises(http.client.RemoteDisconnected):
         cp.UPSTREAM.post(f"http://127.0.0.1:{hangs_up.port}", "/v1/messages", {}, b"{}")
-    assert len(hangs_up.received) == 1
+    assert [r.split(b"\r\n")[0] + r[-2:] for r in hangs_up.received] == [b"POST /v1/messages HTTP/1.1{}"]  # sent once
 
 
 class FakeConnection:
