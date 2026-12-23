@@ -133,3 +133,25 @@ def test_request_the_translator_cannot_read(base: str) -> None:
     assert (s, "Invalid request" in b, len(seen_since(mark))) == (400, True, 0), (
         "a request that cannot be translated is refused before anything goes to Copilot"
     )
+
+
+def test_quota_error_keeps_its_type_and_the_advice_not_to_retry(base: str) -> None:
+    p = start_proxy(base)
+    STATE["script"] = ["402"]
+    s, h, b = call(p, "POST", "/v1/messages", msg(CHAT))
+    assert (s, h.get("x-should-retry"), json.loads(b)["error"]) == (
+        402,
+        "false",
+        {"type": "billing_error", "message": "quota exceeded"},
+    )
+
+
+def test_native_stream_that_breaks_off_inside_an_event_ends_in_a_readable_error(base: str) -> None:
+    STATE["script"] = ["dies-in-an-event"]
+    s, _, b = call(start_proxy(base), "POST", "/v1/messages", msg(stream=True))
+    # events() parses the JSON of every event, as Claude Code does
+    assert (s, [e for e, _ in events(b)], events(b)[-1][1]["error"]["type"]) == (
+        200,
+        ["message_start", "error"],
+        "api_error",
+    )

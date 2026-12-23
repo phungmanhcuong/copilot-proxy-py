@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import time
+import tracemalloc
 from argparse import Namespace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -342,3 +343,75 @@ def test_reset_connection_leaves_no_traceback(proxy: Any, monkeypatch: pytest.Mo
     assert ("Traceback" in stderr.getvalue(), call(proxy, "GET", "/health")[0]) == (False, 200), (
         "H11 a client that resets its connection leaves no traceback on the terminal"
     )
+
+
+def test_request_framing_that_servers_can_read_in_two_ways(proxy: Any) -> None:
+    chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(BODY), BODY)
+    next_request = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    got = {}
+    for name, request in {
+        "unknown coding": HEAD + b"Transfer-Encoding: xyz, chunked\r\n\r\n" + chunked,
+        "chunked twice": HEAD + b"Transfer-Encoding: chunked, chunked\r\n\r\n" + chunked,
+        "endless length": HEAD + b"Content-Length: " + b"9" * 5000 + b"\r\n\r\n",
+    }.items():
+        answer = raw_exchange(proxy, request + next_request, quiet=0.5)
+        got[name] = [int(part.split()[0]) for part in answer.split(b"HTTP/1.1 ")[1:]]
+    assert got == {"unknown coding": [400], "chunked twice": [400], "endless length": [413]}
+
+
+def test_post_to_health_needs_the_key(proxy: Any) -> None:
+    # GET /health is open to all; a POST to it must not read a body for a client without the key
+    proxy.auth_token = "K"
+    assert raw_call(proxy, b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}") == 401
+
+
+def test_body_in_tiny_chunks_takes_little_memory(proxy: Any) -> None:
+    pieces = 200_000
+    chunked = b"Transfer-Encoding: chunked\r\n\r\n" + b"2\r\n[]\r\n" * pieces + b"0\r\n\r\n"
+    tracemalloc.start()
+    try:
+        assert raw_call(proxy, HEAD + chunked) == 400  # not a JSON object
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 5_000_000, f"{peak} bytes of memory for a body of {2 * pieces}"
+
+
+def test_body_is_never_read_as_the_next_request(proxy: Any) -> None:
+    inner = b"POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"
+    length = b"Content-Length: %d\r\n" % len(inner)
+    chunked = b"Transfer-Encoding: chunked\r\n"
+    start = len(STATE["seen"])
+    answers = {}
+    for name, head in {
+        "GET": b"GET /health HTTP/1.1\r\nHost: localhost\r\n" + length,
+        "GET chunked": b"GET /health HTTP/1.1\r\nHost: localhost\r\n" + chunked,
+        "HEAD": b"HEAD / HTTP/1.1\r\nHost: localhost\r\n" + length,
+        "OPTIONS": b"OPTIONS / HTTP/1.1\r\nHost: localhost\r\n" + length,
+        "space before the colon": b"POST /nope HTTP/1.1\r\nHost: localhost\r\nX-A : b\r\n" + length,
+        "no colon": b"POST /nope HTTP/1.1\r\nHost: localhost\r\njunk\r\n" + length,
+        "From line": b"POST /nope HTTP/1.1\r\nHost: localhost\r\nFrom junk\r\n" + length,
+    }.items():
+        answer = raw_exchange(proxy, head + b"\r\n" + inner, quiet=0.5)
+        answers[name] = (answer.count(b"HTTP/1.1 "), int(answer.split()[1]))
+    assert (answers, STATE["seen"][start:]) == (
+        {
+            "GET": (1, 200),
+            "GET chunked": (1, 200),
+            "HEAD": (1, 200),
+            "OPTIONS": (1, 204),
+            "space before the colon": (1, 400),
+            "no colon": (1, 400),
+            "From line": (1, 400),
+        },
+        [],
+    )
+    # a client that sent a body with a GET is told that the connection ends
+    answer = raw_exchange(proxy, b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}", quiet=0.5)
+    assert b"\r\nConnection: close\r\n" in answer
+    # an odd content type is no malformed header
+    multipart = HEAD.replace(b"application/json", b"multipart/form-data")
+    assert raw_call(proxy, multipart + b"Content-Length: %d\r\n\r\n" % len(BODY) + BODY) == 200
+    # without a body the connection stays open for the next request
+    twice = raw_exchange(proxy, b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n" * 2, quiet=0.5)
+    assert twice.count(b"HTTP/1.1 200") == 2

@@ -6,13 +6,14 @@ from __future__ import annotations
 import contextlib
 import http.client
 import io
+import itertools
 import json
 import logging
 import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 import copilot_proxy as cp
 
@@ -66,6 +67,7 @@ SCRIPTED_ERRORS: dict[str, tuple[int, Any, dict[str, str]]] = {
     "429": (429, SLOW_DOWN, {"Retry-After": "7", "x-request-id": "req-1"}),
     "429-now": (429, SLOW_DOWN, {"Retry-After": "0"}),
     "429-long": (429, SLOW_DOWN, {"Retry-After": "100"}),
+    "402": (402, {"error": {"message": "quota exceeded"}}, {"x-should-retry": "false"}),
     "401": (401, {"error": "token expired"}, {}),
     "404": (404, {"error": "unknown endpoint"}, {}),
     "400": (400, {"error": {"message": "prompt is too long"}}, {}),
@@ -132,8 +134,8 @@ class Upstream(BaseHTTPRequestHandler):
     def _json(self, status: int, body: Any, headers: Optional[dict[str, str]] = None) -> None:
         self._raw(status, json.dumps(body).encode(), headers)
 
-    def _sse(self, events: list[str]) -> None:
-        """Chunked, one chunk per event, like the real API."""
+    def _sse(self, events: Iterable[str], complete: bool = True) -> None:
+        """Chunked, one chunk per event, like the real API. Not complete: the end of the body is missing."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
@@ -141,7 +143,8 @@ class Upstream(BaseHTTPRequestHandler):
         for e in events:
             raw = e.encode()
             self.wfile.write(b"%x\r\n%s\r\n" % (len(raw), raw))
-        self.wfile.write(b"0\r\n\r\n")
+        if complete:
+            self.wfile.write(b"0\r\n\r\n")
 
     def do_GET(self) -> None:
         if STATE["models_ok"]:
@@ -165,23 +168,39 @@ class Upstream(BaseHTTPRequestHandler):
         elif step == "close-header":
             self._json(200, {"input_tokens": 42}, {"Connection": "close"})
         elif self.path == "/v1/messages":
-            self._messages(body)
+            self._messages(body, step)
         elif self.path == "/chat/completions":
             self._chat(body, step)
         else:
             self._json(*OTHER_ROUTES.get(self.path, (404, {"error": "unknown endpoint"})))
 
-    def _messages(self, body: dict[str, Any]) -> None:
-        if body.get("stream"):
+    def _messages(self, body: dict[str, Any], step: str) -> None:
+        if step == "dies-in-an-event":
+            self.close_connection = True
+            self._sse([NATIVE_SSE[0], NATIVE_SSE[1][:-30]], complete=False)
+        elif body.get("stream"):
             self._sse(NATIVE_SSE)
         else:
             self._json(200, NATIVE_ANSWER)
+
+    @staticmethod
+    def _slowly(piece: str, count: int) -> Iterator[str]:
+        for _ in range(count):
+            time.sleep(0.01)
+            STATE["pieces"] += 1
+            yield piece
 
     def _chat(self, body: dict[str, Any], step: str) -> None:
         if step == "stream-error":
             self._sse([chat_chunk({"content": "hi"}), 'data: {"error":{"message":"boom"}}\n\n'])
         elif step == "stream-cut":
             self._sse([chat_chunk({"content": "hi"})])
+        elif step == "long-tool-call":  # one argument piece every 10 ms, for 5 s or until the proxy hangs up
+            piece = chat_chunk({"tool_calls": [{"index": 0, "function": {"arguments": "x"}}]})
+            STATE["pieces"] = 0
+            with contextlib.suppress(OSError):
+                self._sse(itertools.chain([chat_chunk({"content": "hi"})], self._slowly(piece, 500)))
+            self.close_connection = True
         elif step == "surrogate-reply":
             self._raw(200, b'{"id":"c1","choices":[{"message":{"content":"x\\ud83d"},"finish_reason":"stop"}]}')
         elif body.get("stream"):
@@ -196,13 +215,13 @@ class FakeTokens(cp.TokenManager):
         self._base = base
         self.refreshes = 0
 
-    def get_token(self, force_refresh: bool = False) -> tuple[str, str]:
-        self.refreshes += bool(force_refresh)
+    def get_token(self, force_refresh: bool = False, refused: Optional[str] = None) -> tuple[str, str]:
+        self.refreshes += bool(force_refresh or refused)
         return "copilot-test", self._base
 
 
 class BrokenTokens(FakeTokens):
-    def get_token(self, force_refresh: bool = False) -> tuple[str, str]:
+    def get_token(self, force_refresh: bool = False, refused: Optional[str] = None) -> tuple[str, str]:
         raise cp.UpstreamError("GitHub -> Copilot token exchange failed (500)")
 
 

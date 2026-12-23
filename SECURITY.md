@@ -49,7 +49,7 @@ python3 copilot_proxy.py start --unix-socket ~/.local/share/copilot-api/proxy.so
 | Flag | What it adds |
 |---|---|
 | `--unix-socket PATH` | No TCP port at all. The socket file is mode 0600 in a 0700 directory, so only your user can connect, and Claude Code's sandboxed commands cannot reach it unless you list it in `sandbox.network.allowUnixSockets` (don't) |
-| `-c --sandbox` | Prints Claude Code settings that keep the login away from what the model runs: `sandbox.filesystem.denyRead` and `permissions.deny Read(...)` for the login files, `allowUnsandboxedCommands: false`, and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` so commands do not inherit credentials from the environment |
+| `-c --sandbox` | Prints Claude Code settings that keep the login away from what the model runs: `sandbox.filesystem.denyRead` and `permissions.deny Read(...)` for the login files, `allowUnsandboxedCommands: false`, and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` so commands do not inherit credentials from the environment (except `GH_TOKEN` and `GITHUB_TOKEN`, which it leaves in place) |
 | `--sandbox-self` (macOS) | Runs the proxy itself under `sandbox-exec`: no access to your home directory except its own script, login, log and socket, and no permission to start other programs |
 
 Notes:
@@ -57,6 +57,8 @@ Notes:
   Claude Code; from `settings.json` they apply too late. `-c` prints the `export` line.
 - The sandbox settings change how Claude Code runs every command (network and file access). Read what `-c --sandbox`
   prints before you put it into `.claude/settings.json`.
+- Claude Code's sandbox limits mistakes and simple attacks. Its documentation says it "isn't a security boundary":
+  for work on code you don't trust, run Claude Code itself in a container or a virtual machine.
 - The proxy refuses `--sandbox-self` if its token file, socket or log would sit directly in the home directory.
 
 ### 3. TCP with a client key
@@ -115,14 +117,14 @@ proxy is refused rather than bypassed.
 | `GET /health` | Open; shows the API address only when no client key is set | - |
 | Silent clients | Disconnected after 120 s without request data; a stalled body gets 408 | env `COPILOT_PROXY_CLIENT_TIMEOUT` (seconds) |
 | Request size | 64 MB body, 2,000,000 JSON items, 100 headers, 64 KB per header line | - |
-| Request framing | `Content-Length` with `Transfer-Encoding`, bare line feeds in a chunked body, unknown transfer codings: 400 | - |
+| Request framing | `Content-Length` with `Transfer-Encoding`, bare line feeds in a chunked body, transfer codings other than `chunked`, a header line that is no header: 400. A body on anything but a POST ends the connection | - |
 | Text from clients on your terminal | Control characters, line breaks and text-direction marks are shown as escapes in the log and in the `--manual` prompt | - |
 | What goes upstream | The client's `Authorization`, `x-api-key` and cookies are never forwarded; only `anthropic-version` and `anthropic-beta` are | env `COPILOT_PROXY_DROP_BETA=1` drops the betas |
 | Upstream TLS | Certificates are always checked; there is no switch to turn that off | - |
 | Upstream address | From GitHub's token answer, only `https` on `*.githubcopilot.com` or `*.ghe.com`; otherwise the built-in address stays | `-a individual\|business\|enterprise` picks the built-in one |
 | Saved login | Written atomically, mode 0600, in a 0700 directory | `--token-file` |
 | Usage log | Off; a new file is mode 0600 | `--usage-log FILE` |
-| Approve each request by hand | Off | `--manual` |
+| Approve each request by hand | Off; `count_tokens` then stays local | `--manual` |
 | Slow down | Off | `-r SECONDS`, `-w` |
 
 ## What the proxy keeps
@@ -175,7 +177,7 @@ which is a documented choice.
 |---|---|---|
 | Live probes that hold | 15 of 28 | 28 of 28 |
 | Offline checks (then `test_offline.py`, now `tests/`) | 98 | 119 (11 for the findings, 10 for the controls that held) |
-| bandit | 0 high, 2 medium, 2 low | the same 4 notes; see [Check it yourself](#check-it-yourself) |
+| bandit | 0 high, 2 medium, 2 low | the same 4 notes; today 3, see [Check it yourself](#check-it-yourself) |
 | Secrets in the git history (13 patterns) | 0 | 0 |
 
 | Id | Severity | Finding | State | Check |
@@ -204,23 +206,41 @@ What held at the scan, and is now checked on every run (`SC1` to `SC10`):
 - No token in the log at debug level.
 - An upstream with a self-signed certificate was refused and received nothing.
 
-Not covered by the scan: fuzzing beyond these probes, Windows and Linux, the `bwrap` line in [Getting started](docs/getting-started.md#the-sandbox-setup), how each
+## Review of 23 Dec 2026
+
+Every control above was attacked again on Linux, with Python 3.9 and 3.15 and a fake Copilot. No website and no client without
+the key reached the account. These gaps were found and closed; each has a test:
+
+| Severity | Finding | Test |
+|---|---|---|
+| Medium with `--manual` | `count_tokens` sent the whole prompt to Copilot without asking | `test_manual_approval_keeps_token_counts_local` |
+| Medium behind a server that shares connections, else low | The body of a GET, HEAD or OPTIONS, and what followed a malformed header line, was read as the next request | `test_body_is_never_read_as_the_next_request` |
+| Medium, rare | `--token-file=~/x` saved the login in a directory named `~`, while the sandbox settings protected the one in your home directory | `test_home_directory_sign_in_the_login_options` |
+| Medium, rare | A login with a line break inside was printed in the error | `test_damaged_login_is_refused_without_showing_it` |
+| Low | 8 MB in 2-byte chunks took 550 MB of memory, on `POST /health` without the key | `test_body_in_tiny_chunks_takes_little_memory`, `test_post_to_health_needs_the_key` |
+| Low | A redirect from GitHub would have taken the login along; `ALL_PROXY` was not used for GitHub | `test_a_redirect_does_not_take_the_login_along`, `test_all_proxy_covers_the_calls_to_github` |
+| Low | An empty `COPILOT_PROXY_AUTH_TOKEN` started the proxy without a key | `test_values_from_the_environment_are_checked` |
+
+Seen and left as it is, all low: a lone carriage return inside a header is read as a line break (common servers in
+front refuse it); a second `Host` header is ignored; `HEAD` gets an empty 200 without any check; an existing token
+directory keeps its mode.
+
+Not covered by the scan or the review: fuzzing beyond these probes, Windows, the `bwrap` line in [Getting started](docs/getting-started.md#the-sandbox-setup), how each
 browser's own local-network rules treat requests to `127.0.0.1`, and the Copilot service itself.
 
 ## Check it yourself
 
 ```bash
 pip install -e '.[test]'
-pytest tests/test_security.py   # 20 tests with the 21 checks SC1-SC10 and H1-H11; no network, login or quota
+pytest tests/test_security.py   # 24 tests, among them the 21 checks SC1-SC10 and H1-H11; no network
 pytest                          # all tests
 pip install bandit && bandit copilot_proxy.py
 ```
 
-bandit reports 4 notes, none of them a defect:
+bandit reports 3 notes, none of them a defect:
 
 | Note | Why it is not a defect |
 |---|---|
-| B310 `urlopen` | The URLs are constants on `https://github.com` and `https://api.github.com`, or the checked Copilot API address (C9) |
 | B104 bind to all interfaces | The line compares the listen address with `0.0.0.0`; it does not bind to it |
 | B606 process without a shell | `--sandbox-self` re-executes the interpreter under `sandbox-exec` with a fixed argument list |
 | B105 hard-coded password | The string is the option value `auto` |
@@ -244,9 +264,9 @@ None of these calls reaches Copilot.
   does not support this. Heavy or automated use can trigger abuse detection and get Copilot access suspended. `-r` and
   `--manual` slow things down.
 - **Cost.** With `--any-model`, a model name the account does not list falls back to a Sonnet model, and Opus costs
-  several times more than Sonnet. Pin the models with `-m` and `-s`, set `--subagent-model`, and watch `GET /stats`.
-- **Local denial of service.** A local program can still open many connections (each is dropped after the client
-  timeout) or send bodies up to the limits.
+  two to three times as much as Sonnet. Pin the models with `-m` and `-s`, set `--subagent-model`, and watch `GET /stats`.
+- **Local denial of service.** A local program can still open many connections (each is dropped once it is silent for
+  the client timeout; one that keeps sending a byte now and then is not) or send bodies up to the limits.
 - **Rare duplicate request.** If Copilot closes a kept connection at the moment a request is sent, the proxy sends
   that request once more on a new connection.
 - **Other platforms.** `--sandbox-self` is macOS only. The Linux `bwrap` line in [Getting started](docs/getting-started.md#the-sandbox-setup) is not tested.

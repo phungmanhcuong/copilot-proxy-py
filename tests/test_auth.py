@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 import copilot_proxy as cp
+from tests import helpers
 from tests.helpers import FakeGitHub, captured_log, copilot_token
 
 DEVICE = {
@@ -97,6 +98,11 @@ def test_copilot_token_check_tells_an_outage_from_a_refusal(monkeypatch: pytest.
     github(monkeypatch, (0, {"error": "TimeoutError: timed out"}))
     with pytest.raises(cp.UpstreamError, match="Cannot reach https://api.github.com: TimeoutError"):
         cp.copilot_token_works("gho_x")
+    # GitHub is there but cannot answer: a new device login would not help
+    github(monkeypatch, (503, {"error": "Unicorn!"}), (429, {}))
+    for status in (503, 429):
+        with pytest.raises(cp.UpstreamError, match=f"cannot check the login now .{status}."):
+            cp.copilot_token_works("gho_x")
 
 
 def test_editor_login_first_working_token_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -229,6 +235,113 @@ def test_parallel_requests_share_one_token_exchange(monkeypatch: pytest.MonkeyPa
     assert (got, len(exchanges)) == (["c1"] * 8, 1)
 
 
+def test_slow_refresh_does_not_hold_up_requests_with_a_good_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    github(monkeypatch, copilot_token("c1", lifetime=1000))
+    tm = cp.TokenManager("gho_x")
+    tm.get_token()
+    asked, answer = threading.Event(), threading.Event()
+    exchanges: list[str] = []
+
+    def hanging_exchange(*_args: Any, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        exchanges.append("x")
+        asked.set()
+        assert answer.wait(5)
+        return copilot_token("c2")
+
+    monkeypatch.setattr(cp, "http_json_request", hanging_exchange)
+    got: list[str] = []
+    refused = [threading.Thread(target=lambda: got.append(tm.get_token(force_refresh=True)[0])) for _ in range(8)]
+    for t in refused:
+        t.start()
+    assert asked.wait(5)
+    started = time.monotonic()
+    release = threading.Timer(1, answer.set)
+    release.start()
+    assert (tm.get_token()[0], time.monotonic() - started < 0.5) == ("c1", True)
+    for t in refused:
+        t.join()
+    # eight requests refused with 401 at the same time: one exchange, not eight
+    assert (got, len(exchanges)) == (["c2"] * 8, 1)
+
+
+def test_late_401_answers_do_not_throw_the_new_token_away(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = github(monkeypatch, *(copilot_token(f"c{i}") for i in range(1, 9)))
+    tm = cp.TokenManager("gho_x")
+    tm.get_token()
+    monkeypatch.setattr(cp, "trusted_api_url", lambda url: base)
+    guard = cp.RequestGuard(None, False, False)
+    server = helpers.serve(cp.ProxyServer(("127.0.0.1", 0), tm, cp.ModelCatalog(tm), guard, False, mode="native"))
+    post = cp.UpstreamPool.post
+
+    def refuses_c1(self: Any, _base: str, path: str, headers: dict[str, str], body: bytes) -> Any:
+        if headers["Authorization"] == "Bearer c1":
+            tm.get_token(refused="c1")  # another request had its 401 first and has replaced the token since
+            helpers.STATE["script"] = ["401"]
+        return post(self, base, path, headers, body)
+
+    monkeypatch.setattr(cp.UpstreamPool, "post", refuses_c1)
+    assert helpers.call(server, "POST", "/v1/messages", helpers.msg())[0] == 200
+    assert (tm.get_token()[0], len(fake.calls)) == ("c2", 2)
+
+
+def test_token_and_expiry_are_replaced_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = {"api": "https://api.githubcopilot.com"}
+    github(monkeypatch, copilot_token("c1", lifetime=0.05, endpoints=api), copilot_token("c2", endpoints=api))
+    tm = cp.TokenManager("gho_x")
+    tm.get_token()
+    time.sleep(0.1)
+    got: list[str] = []
+    trusted = cp.trusted_api_url
+
+    def meanwhile(url: Any) -> Any:  # called in the middle of the exchange
+        reader = threading.Thread(target=lambda: got.append(tm.get_token()[0]))
+        reader.start()
+        reader.join(0.2)
+        return trusted(url)
+
+    monkeypatch.setattr(cp, "trusted_api_url", meanwhile)
+    tm.get_token()
+    time.sleep(0.1)
+    assert set(got) == {"c2"}, "a request got the expired token"
+
+
+def test_parallel_requests_share_one_failed_exchange(monkeypatch: pytest.MonkeyPatch) -> None:
+    tries: list[str] = []
+
+    def slow_failure(*_args: Any, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        tries.append("x")
+        time.sleep(0.3)
+        return 0, {"error": "TimeoutError: timed out"}
+
+    monkeypatch.setattr(cp, "http_json_request", slow_failure)
+    tm = cp.TokenManager("gho_x")
+    errors: list[str] = []
+
+    def request() -> None:
+        try:
+            tm.get_token()
+        except cp.UpstreamError as exc:
+            errors.append(str(exc))
+
+    threads = [threading.Thread(target=request) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert (len(tries), len(errors), "timed out" in errors[-1]) == (1, 8, True)
+    with pytest.raises(cp.UpstreamError):
+        tm.get_token()
+    assert len(tries) == 2  # a later request tries again
+
+
+def test_token_is_used_until_it_expires_when_github_is_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    github(monkeypatch, copilot_token("c1", lifetime=40), (503, {"error": "down"}))
+    tm = cp.TokenManager("gho_x")
+    assert [tm.get_token()[0] for _ in range(2)] == ["c1", "c1"]
+    with pytest.raises(cp.UpstreamError):  # Copilot refused it (401): it is no good any more
+        tm.get_token(force_refresh=True)
+
+
 def test_token_exchange_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     github(monkeypatch, (401, {"message": "Bad credentials"}))
     with pytest.raises(cp.UpstreamError, match=r"token exchange failed \(401\).*Bad credentials"):
@@ -331,3 +444,10 @@ def test_usage_request_and_copilot_headers(monkeypatch: pytest.MonkeyPatch) -> N
     assert (agent["X-Initiator"], agent["Copilot-Vision-Request"]) == ("agent", "true")
     assert (user["Editor-Version"], user["X-GitHub-Api-Version"]) == (cp.EDITOR_VERSION, cp.COPILOT_API_VERSION)
     assert user["X-Request-Id"] != agent["X-Request-Id"]
+
+
+def test_damaged_login_is_refused_without_showing_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cp, "GITHUB_API_BASE_URL", "http://127.0.0.1:1")
+    with pytest.raises(cp.UpstreamError, match="line break inside; log in again") as error:
+        cp.copilot_token_works("gho_first\nsecond")
+    assert "gho_" not in str(error.value)

@@ -187,3 +187,8 @@ def test_json_helpers() -> None:
         {},
         {},
     )
+
+
+def test_token_estimate_does_not_read_a_pdf_as_text() -> None:
+    pdf = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "A" * 1_400_000}}
+    assert 1000 < cp.estimate_tokens({"messages": [{"role": "user", "content": [pdf]}]}) < 2000

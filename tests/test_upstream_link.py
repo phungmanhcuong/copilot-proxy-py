@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
 import logging
 import socket
@@ -224,3 +225,63 @@ def test_log_lines_are_made_printable() -> None:
     assert log_filter.filter(record) is True  # arguments that do not fit the message: the message alone is kept
     assert (record.msg, record.args) == ("%d models\\x1b[2J", ())
     assert cp.printable("a\rb\u202ec\nd") == "a\\x0db\\u202ec\\x0ad"
+    assert cp.printable("\u061c\u200e\u200f") == "\\u061c\\u200e\\u200f"
+
+
+def test_a_redirect_does_not_take_the_login_along() -> None:
+    other = serve(Recorder(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"token\":\"x\"}"))
+    location = f"Location: http://localhost:{other.port}/".encode()
+    github = serve(Recorder(b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n" + location + b"\r\n\r\n"))
+    status, _ = cp.http_json_request("GET", f"http://127.0.0.1:{github.port}/", {"Authorization": "token gho_x"})
+    assert (status, other.received) == (302, [])
+
+
+def test_all_proxy_covers_the_calls_to_github(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the calls to Copilot already went through ALL_PROXY, or were refused for a proxy type the proxy cannot use
+    proxy = serve(Recorder(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n{\"a\": 1}"))
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALL_PROXY", f"http://127.0.0.1:{proxy.port}")
+    assert cp.http_json_request("GET", "http://github.invalid/x") == (200, {"a": 1})
+    assert proxy.received[0].startswith(b"GET http://github.invalid/x")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
+    status, body = cp.http_json_request("GET", "http://github.invalid/x")
+    assert (status, "Unsupported socks5:// proxy" in body["error"]) == (0, True)
+    monkeypatch.setenv("ALL_PROXY", "http://user:p[ss@127.0.0.1:3128")  # a "[" that is not escaped
+    status, body = cp.http_json_request("GET", "http://github.invalid/x")
+    assert (status, body["error"]) == (0, "OSError: Unreadable http proxy setting")
+
+
+def test_an_answer_sent_before_the_whole_body_was_read_is_passed_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = serve(Recorder(b"HTTP/1.1 413 Too Large\r\nContent-Length: 9\r\n\r\ntoo large"))
+    send = http.client.HTTPConnection.send
+
+    def hung_up_during_the_body(self: http.client.HTTPConnection, data: Any) -> None:
+        send(self, data)
+        if data == b"{}":
+            raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "send", hung_up_during_the_body)
+    pool = cp.UpstreamPool()
+    up = pool.post(f"http://127.0.0.1:{server.port}", "/v1/messages", {}, b"{}")
+    assert (up.status, up.body(), len(server.received), pool._idle) == (413, b"too large", 1, {})
+
+
+def test_answer_with_connection_close_is_hung_up_on_when_it_is_no_longer_read() -> None:
+    hung_up = threading.Event()
+
+    class Streaming(RecorderHandler):
+        def handle(self) -> None:
+            super().handle()
+            self.request.settimeout(5)
+            with contextlib.suppress(OSError):
+                if not self.request.recv(1):
+                    hung_up.set()
+
+    server = Recorder(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: 1\n\n")
+    server.RequestHandlerClass = Streaming
+    serve(server)
+    up = cp.UpstreamPool().post(f"http://127.0.0.1:{server.port}", "/v1/messages", {}, b"{}")
+    assert next(up.lines()) == b"data: 1\n"
+    up.close()
+    assert hung_up.wait(2), "Copilot goes on writing an answer nobody reads"

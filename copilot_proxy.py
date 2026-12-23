@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import email.errors
 import hmac
 import http.client
 import ipaddress
@@ -103,6 +104,7 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 
 
 DEFAULT_PORT = 4141
+PING_SECONDS = 5.0  # longest silence towards the client while Copilot sends tool arguments, which are held back
 DEFAULT_HOST = "127.0.0.1"
 # Upstream 429/5xx retries before streaming. Default 0: Claude Code's SDK already retries on Retry-After (which
 # the proxy forwards), and a rejected 429/5xx costs no tokens, so proxy-side retries only help other clients.
@@ -119,6 +121,8 @@ MAX_JSON_ITEMS = 2_000_000
 # Seconds a client may stay silent while the proxy waits for its request or for it to take the answer. Without
 # a limit, connections that never finish their request each hold a thread for ever.
 CLIENT_TIMEOUT = _env_int("COPILOT_PROXY_CLIENT_TIMEOUT", 120, 1, 3600)
+WRITE_SIZE = 65536  # bytes sent to the client at once
+DISCARD_SECONDS = 5.0  # how long the rest of a refused request is read and dropped before the connection is closed
 API_HOST_SUFFIXES = (".githubcopilot.com", ".ghe.com")  # where the Copilot API may live (GitHub.com, GHE.com)
 # Idle connections to Copilot kept for the next request. Measured 2026-11: a new TLS connection to
 # api.individual.githubcopilot.com took 524 ms (median of 5); Copilot kept an idle connection open for 90 s and
@@ -132,6 +136,8 @@ JSON_TYPE = "application/json; charset=utf-8"
 # request is over CLEAR_TRIGGER input tokens, Copilot replaces all but the last CLEAR_KEEP tool results with a
 # placeholder. Only added when the client sent no `context_management` of its own.
 CONTEXT_EDIT_MODES = ("off", "tools", "thinking", "both")
+ROUTE_MODES = ("auto", "native", "translate")
+COUNT_MODES = ("auto", "native", "estimate")
 CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27"
 CLEAR_TRIGGER = _env_int("COPILOT_PROXY_CLEAR_TRIGGER", 100000, 1000, 10_000_000)
 CLEAR_KEEP = _env_int("COPILOT_PROXY_CLEAR_KEEP", 3, 0, 1000)
@@ -140,7 +146,8 @@ CLEAR_STEP = _env_int("COPILOT_PROXY_CLEAR_STEP", 10, 1, 1000)
 LOG = logging.getLogger("copilot-proxy")
 
 _UNSAFE = {c: "\\x%02x" % c for c in (*range(0x20), *range(0x7f, 0xa0))}
-_UNSAFE.update({c: "\\u%04x" % c for c in (0x2028, 0x2029, *range(0x202a, 0x202f), *range(0x2066, 0x206a))})
+_UNSAFE.update({c: "\\u%04x" % c
+                for c in (0x61c, 0x200e, 0x200f, 0x2028, 0x2029, *range(0x202a, 0x202f), *range(0x2066, 0x206a))})
 
 
 def printable(value: Any) -> str:
@@ -220,6 +227,13 @@ def _dicts(items: Any) -> list[dict[str, Any]]:
     return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would send the login along to wherever a redirect points; GitHub's API routes used here have none."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 def http_json_request(
     method: str,
     url: str,
@@ -235,7 +249,14 @@ def http_json_request(
                    **(headers or {})}
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as resp:
+        target = urllib.parse.urlsplit(url)
+        upstream_proxy(target.scheme, target.hostname or "")  # refuses a proxy type that urllib would go around
+        proxies = urllib.request.getproxies()
+        if "all" in proxies:  # ALL_PROXY, which urllib reads but does not use
+            proxies.setdefault(target.scheme, proxies["all"])
+        opener = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler(proxies),
+                                             urllib.request.HTTPSHandler(context=_SSL))
+        with opener.open(req, timeout=timeout) as resp:
             status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read()
@@ -307,7 +328,10 @@ def upstream_proxy(scheme: str, host: str) -> Optional[tuple[str, int, dict[str,
     url = proxies.get(scheme) or proxies.get("all")
     if not url:
         return None
-    p = urllib.parse.urlsplit(url if "://" in url else "//" + url)  # no scheme: parse it as host[:port]
+    try:
+        p = urllib.parse.urlsplit(url if "://" in url else "//" + url)  # no scheme: parse it as host[:port]
+    except ValueError:
+        raise OSError(f"Unreadable {scheme} proxy setting") from None
     if p.scheme not in ("http", "") or not p.hostname:
         # fail closed: going direct could bypass a required egress proxy
         raise OSError(f"Unsupported {p.scheme or 'http'}:// proxy for {scheme} (only http:// proxies)")
@@ -421,6 +445,7 @@ class UpstreamResponse:
         if self._complete and not self._resp.will_close:
             self._pool.give(self._key, link)
         else:
+            self._resp.close()  # with "Connection: close" the answer, not the link, holds the socket
             link.http.close()
 
 
@@ -440,14 +465,28 @@ class UpstreamPool:
         while True:
             link = link or _connect(base_url)
             try:
-                link.http.request("POST", link.prefix + path, body=body, headers={**headers, **link.headers})
-                return UpstreamResponse(self, base_url, link, link.http.getresponse())
+                cut_off = self._send(link, path, headers, body, reused)
+                resp = link.http.getresponse()
+                resp.will_close = resp.will_close or cut_off
+                return UpstreamResponse(self, base_url, link, resp)
             except BaseException as exc:
                 link.http.close()
                 # Copilot can close a kept connection just as the request goes out: once more, on a new one
                 if not (reused and isinstance(exc, self.STALE)):
                     raise
                 link, reused = None, False
+
+    @staticmethod
+    def _send(link: _Link, path: str, headers: dict[str, str], body: bytes, reused: bool) -> bool:
+        """Send the request. True: Copilot hung up before it had the whole body, on a new connection. It then has
+        usually sent the reason first (413, too large), which is worth more to the client than "Broken pipe"."""
+        try:
+            link.http.request("POST", link.prefix + path, body=body, headers={**headers, **link.headers})
+        except (BrokenPipeError, ConnectionResetError):
+            if reused:
+                raise
+            return True
+        return False
 
     def _take(self, key: str) -> Optional[_Link]:
         while True:
@@ -496,6 +535,8 @@ def github_headers(github_token: Optional[str] = None) -> dict[str, str]:
         "X-GitHub-Api-Version": GITHUB_API_VERSION,
     }
     if github_token:
+        if re.search(r"\s", github_token):  # http.client would refuse it with an error that shows the login
+            raise UpstreamError("The GitHub login has a space or a line break inside; log in again (auth)")
         h["Authorization"] = f"token {github_token}"
     return h
 
@@ -537,11 +578,13 @@ def save_github_token(path: Path, token: str) -> None:
 
 def copilot_token_works(github_token: str) -> tuple[bool, int]:
     """Whether GitHub exchanges this login for a Copilot token. Raises UpstreamError when GitHub cannot be
-    reached, so that an outage is not taken for a rejected login."""
+    reached or fails itself (429, 5xx), so that an outage is not taken for a rejected login."""
     status, data = http_json_request(
         "GET", f"{GITHUB_API_BASE_URL}/copilot_internal/v2/token", github_headers(github_token))
     if status == 0:
         raise UpstreamError(f"Cannot reach {GITHUB_API_BASE_URL}: {data.get('error')}")
+    if status in RETRY_STATUSES:
+        raise UpstreamError(f"GitHub cannot check the login now ({status}); try again later")
     return status == 200 and "token" in data, status
 
 
@@ -638,51 +681,68 @@ class TokenManager:
         self.github_token = github_token
         self.show_token = show_token
         self._lock = threading.Lock()
-        self._token: Optional[str] = None
-        self._expires_at = 0.0
-        self._base_url = COPILOT_API_URLS.get(account_type, COPILOT_API_URLS["individual"])
+        # (token, API base URL, time it expires): replaced as a whole, so that it can be read without the lock
+        self._current: tuple[Optional[str], str, float] = (
+            None, COPILOT_API_URLS.get(account_type, COPILOT_API_URLS["individual"]), 0.0)
+        self._failed_at, self._failure = 0.0, ""  # the last failed exchange (monotonic time, message)
         self._stop = threading.Event()
 
     @property
     def api_base_url(self) -> str:
-        return self._base_url
+        return self._current[1]
 
-    def get_token(self, force_refresh: bool = False) -> tuple[str, str]:
-        """(Copilot token, API base URL). Raises UpstreamError when the token exchange fails."""
+    def get_token(self, force_refresh: bool = False, refused: Optional[str] = None) -> tuple[str, str]:
+        """(Copilot token, API base URL). `refused`: the token Copilot answered 401 to; only when that is still the
+        current one is it exchanged. Raises UpstreamError when the token exchange fails. The lock is only for an
+        exchange: while a slow one runs in the background, requests go on with the token that is still good."""
+        known, base, expires_at = self._current
+        force_refresh = force_refresh or (refused is not None and refused == known)
+        if not force_refresh and known and time.time() < expires_at - 60:
+            return known, base
+        asked = time.monotonic()
         with self._lock:
-            if not force_refresh and self._token and time.time() < self._expires_at - 60:
-                return self._token, self._base_url
-            return self._refresh_locked()
+            token, new_base, _ = self._current
+            if token and token != known:  # another thread replaced it while this one waited
+                return token, new_base
+            try:
+                if self._failed_at > asked:  # or failed to: ten requests must not wait for ten timeouts in a row
+                    raise UpstreamError(self._failure)
+                return self._refresh_locked()
+            except UpstreamError:
+                if known and not force_refresh and time.time() < expires_at:
+                    return known, base  # in its last minute, but still good
+                raise
 
     def _refresh_locked(self) -> tuple[str, str]:
         status, data = http_json_request(
             "GET", f"{GITHUB_API_BASE_URL}/copilot_internal/v2/token", github_headers(self.github_token))
         if status != 200 or not isinstance(data.get("token"), str):
-            raise UpstreamError(f"GitHub -> Copilot token exchange failed ({status}): {str(data)[:300]}")
-        self._token = data["token"]
+            self._failed_at = time.monotonic()
+            self._failure = f"GitHub -> Copilot token exchange failed ({status}): {str(data)[:300]}"
+            raise UpstreamError(self._failure)
+        token, base = data["token"], self.api_base_url
         exp = data.get("expires_at")
         if isinstance(exp, (int, float)) and exp > time.time():
-            self._expires_at = float(exp)
+            expires_at = float(exp)
         else:
-            self._expires_at = time.time() + int(data.get("refresh_in", 1500))
+            expires_at = time.time() + int(data.get("refresh_in", 1500))
         api = _dict_get(data, "endpoints").get("api")
         if api and trusted_api_url(api):
-            self._base_url = trusted_api_url(api) or self._base_url
+            base = trusted_api_url(api) or base
         elif api:  # the Copilot token and every prompt go to this address: never to an unexpected one
             LOG.warning("Ignoring the API address in GitHub's answer (%s): not https on a GitHub Copilot host", api)
-        LOG.info("Copilot token refreshed (base=%s, expires_in=%ds)",
-                 self._base_url, int(self._expires_at - time.time()))
+        self._current = (token, base, expires_at)
+        LOG.info("Copilot token refreshed (base=%s, expires_in=%ds)", base, int(expires_at - time.time()))
         if self.show_token:
-            LOG.info("Copilot token: %s", self._token)
-        return self._token, self._base_url
+            LOG.info("Copilot token: %s", token)
+        return token, base
 
     def start_background_refresh(self) -> None:
         self.get_token(force_refresh=True)
 
         def loop() -> None:
             while not self._stop.is_set():
-                with self._lock:
-                    wait = max(30.0, self._expires_at - time.time() - 90.0)
+                wait = max(30.0, self._current[2] - time.time() - 90.0)
                 if self._stop.wait(timeout=wait):
                     break
                 try:
@@ -809,7 +869,7 @@ class ModelCatalog:
             token, base = self.tm.get_token()
             status, data = http_json_request("GET", f"{base}/models", self.tm.copilot_headers(token))
             if status == 401:
-                token, base = self.tm.get_token(force_refresh=True)
+                token, base = self.tm.get_token(refused=token)
                 status, data = http_json_request("GET", f"{base}/models", self.tm.copilot_headers(token))
         except UpstreamError as exc:
             status, data = 0, {"error": str(exc)}
@@ -935,6 +995,19 @@ class ModelCatalog:
 # ---------------------------------------------------------------------------
 
 
+def _document_text(block: dict[str, Any]) -> str:
+    """An Anthropic document block as text. The translated route has no form for a PDF or a remote file: a note takes
+    its place, so that the model can say what it did not get instead of answering as if nothing was attached."""
+    src = _dict_get(block, "source")
+    if src.get("type") == "text" and isinstance(src.get("data"), str):
+        return src["data"]
+    note = f"[Document {block.get('title') or ''} not included: the proxy cannot pass this file type to this model]"
+    if src.get("type") == "content":
+        parts = _dicts(src.get("content")) or [{"type": "text", "text": _blocks_text(src.get("content"))}]
+        return _blocks_text(parts + [{"type": "text", "text": note}] * any(b.get("type") != "text" for b in parts))
+    return note
+
+
 def _blocks_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -948,6 +1021,8 @@ def _blocks_text(content: Any) -> str:
                     parts.append(b["text"])
                 elif b.get("type") == "tool_result":
                     parts.append(_blocks_text(b.get("content", "")))
+                elif b.get("type") == "document":
+                    parts.append(_document_text(b))
     return "\n".join(p for p in parts if p)
 
 
@@ -1008,6 +1083,8 @@ def _user_messages(content: Any) -> tuple[list[dict[str, Any]], bool]:
             parts += [img for img in map(_image_part, _dicts(b.get("content"))) if img]
         elif kind == "text":
             parts.append({"type": "text", "text": b.get("text", "")})
+        elif kind == "document":
+            parts.append({"type": "text", "text": _document_text(b)})
         elif kind == "image":
             img = _image_part(b)
             if img:
@@ -1089,10 +1166,17 @@ def anthropic_to_openai_request(
 # ---------------------------------------------------------------------------
 
 FINISH_MAP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use",
-              "function_call": "tool_use", "content_filter": "end_turn"}
+              "function_call": "tool_use", "content_filter": "refusal"}
 
 
-def map_finish_reason(reason: Optional[str]) -> str:
+# the answer stopped early: its last tool call can be incomplete, so the client must not be told to run it
+CUT_SHORT = ("length", "content_filter")
+
+
+def map_finish_reason(reason: Optional[str], has_tools: bool = False) -> str:
+    """`has_tools`: the answer holds tool calls. Copilot does not always say so in its reason."""
+    if has_tools and reason not in CUT_SHORT:
+        return "tool_use"
     return FINISH_MAP.get(reason or "", "end_turn")
 
 
@@ -1153,12 +1237,11 @@ def openai_to_anthropic_response(resp: dict[str, Any], model: str) -> dict[str, 
             fn = _dict_get(tc, "function")
             blocks.append({"type": "tool_use", "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:16]}",
                            "name": fn.get("name", ""), "input": _parse_args(fn.get("arguments"))})
-    if any(b["type"] == "tool_use" for b in blocks):
-        finish = "tool_calls"
+    has_tools = any(b["type"] == "tool_use" for b in blocks)
     if not blocks:
         blocks.append({"type": "text", "text": ""})
     return {"id": _msg_id(resp.get("id")), "type": "message", "role": "assistant", "model": model,
-            "content": blocks, "stop_reason": map_finish_reason(finish), "stop_sequence": None,
+            "content": blocks, "stop_reason": map_finish_reason(finish, has_tools), "stop_sequence": None,
             "usage": anthropic_usage(resp.get("usage"))}
 
 
@@ -1178,13 +1261,13 @@ class StreamTranslator:
         self.msg_id = _msg_id(None)
         self.started = False
         self.finished = False
-        self.finish_seen = False  # Copilot sent a finish_reason: the answer is complete
+        self.finish: Optional[str] = None  # Copilot's finish_reason; once it is there the answer is complete
         self.next_index = 0
         self.open_index: Optional[int] = None
         self.open_type: Optional[str] = None
         self.tools: dict[int, dict[str, Any]] = {}
-        self.stop_reason = "end_turn"
         self.usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
+        self._last_sent = time.monotonic()
 
     def _start(self, ev: list[bytes]) -> None:
         if self.started:
@@ -1241,8 +1324,16 @@ class StreamTranslator:
                 if isinstance(fn.get("arguments"), str):
                     slot["args"].append(fn["arguments"])
             if choice.get("finish_reason"):
-                self.finish_seen = True
-                self.stop_reason = map_finish_reason(choice["finish_reason"])
+                self.finish = str(choice["finish_reason"])
+        return ev
+
+    def with_ping(self, ev: list[bytes]) -> list[bytes]:
+        """The events of one chunk, or a ping when there was none for PING_SECONDS. While tool arguments are held
+        back it shows Claude Code that the stream is alive, and the proxy whether the client is still there."""
+        if not ev and self.started and time.monotonic() - self._last_sent >= PING_SECONDS:
+            ev = [sse("ping", {"type": "ping"})]
+        if ev:
+            self._last_sent = time.monotonic()
         return ev
 
     def finalize(self) -> list[bytes]:
@@ -1262,10 +1353,9 @@ class StreamTranslator:
             ev.append(sse("content_block_delta", {"type": "content_block_delta", "index": idx,
                                                   "delta": {"type": "input_json_delta", "partial_json": args}}))
             ev.append(sse("content_block_stop", {"type": "content_block_stop", "index": idx}))
-        if self.tools:
-            self.stop_reason = "tool_use"
+        stop_reason = map_finish_reason(self.finish, bool(self.tools))
         ev.append(sse("message_delta", {"type": "message_delta",
-                                        "delta": {"stop_reason": self.stop_reason, "stop_sequence": None},
+                                        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
                                         "usage": self.usage}))
         ev.append(sse("message_stop", {"type": "message_stop"}))
         return ev
@@ -1289,7 +1379,7 @@ def estimate_tokens(payload: dict[str, Any]) -> int:
             for i in o:
                 walk(i)
         elif isinstance(o, dict):
-            if o.get("type") == "image":
+            if o.get("type") in ("image", "base64"):  # base64: the data of a PDF, which is not text either
                 images += 1
                 return
             for k, v in o.items():
@@ -1371,6 +1461,40 @@ def _fit_effort(config: Any, levels: list[str]) -> Any:
     return fitted
 
 
+def claude_version(model: str) -> tuple[int, ...]:
+    """(5, 5) for claude-sonnet-5.5, () for another model. A date or the 41 in claude-opus-41 is no version part."""
+    return tuple(int(n) for n in re.findall(r"(?<!\d)\d(?!\d)", model)[:2]) if model.startswith("claude") else ()
+
+
+def adaptive_only(model: str) -> bool:
+    """Claude 4.7 and later think adaptively and refuse a fixed thinking budget (400)."""
+    return claude_version(model) >= (4, 7)
+
+
+def fit_new_claude(body: dict[str, Any]) -> None:
+    """Claude 4.7 and later answer 400 to the settings of older models, and by default the proxy maps every older
+    model to such a one. Per Anthropic's thinking configuration reference and error list (2026-12): no fixed
+    thinking budget, so it becomes adaptive thinking; no temperature, top_p or top_k; and thinking cannot be
+    disabled on Fable, nor on Opus and Sonnet from 5.5 on. There the field has to be left out, which means adaptive
+    thinking; only Sonnet 5.5 has a replacement, between_tools, up to effort high."""
+    model = body.get("model", "")
+    if not adaptive_only(model):
+        return
+    for k in ("temperature", "top_p", "top_k"):
+        body.pop(k, None)
+    kind = _dict_get(body, "thinking").get("type")
+    if kind == "enabled":
+        kept = {k: v for k, v in body["thinking"].items() if k != "budget_tokens"}
+        body["thinking"] = {**kept, "type": "adaptive"}
+    elif kind == "disabled" and ("fable" in model or (claude_version(model) >= (5, 5) and "haiku" not in model)):
+        efforts = [_dict_get(holder, "output_config").get("effort") for holder in (body, *body["messages"])]
+        if model.startswith("claude-sonnet-5.5") and efforts[0] not in ("xhigh", "max") and not any(efforts[1:]):
+            body["thinking"] = {"type": "between_tools"}
+        else:
+            LOG.info("%s cannot run with thinking disabled; sent without the field (adaptive thinking)", model)
+            del body["thinking"]
+
+
 def fit_to_model(body: dict[str, Any], supports: dict[str, Any]) -> bool:
     """Fit a native request to what Copilot's model list says the model can do (`supports`). Claude Code sends
     the settings of the model it was told it has, and the proxy may have mapped that to another one:
@@ -1380,12 +1504,14 @@ def fit_to_model(body: dict[str, Any], supports: dict[str, Any]) -> bool:
       {"role": "system", "content": [], "output_config": {...}}.
     Without this Copilot answers 400 (measured: Claude Code 2.1.332, claude-haiku-4.5). Returns True when a
     per-turn message was removed; the caller then drops the per-turn beta too. Nothing is changed when the
-    model's capabilities are not known."""
+    model's capabilities are not known, except what fit_new_claude does."""
     if not supports:
+        fit_new_claude(body)
         return False
     th = body.get("thinking")
     budget = supports.get("max_thinking_budget")
     if isinstance(th, dict) and th.get("type") == "adaptive" and not supports.get("adaptive_thinking") \
+            and not adaptive_only(body.get("model", "")) \
             and isinstance(budget, int) and isinstance(body.get("max_tokens"), int):
         budget = min(budget, body["max_tokens"] - 1024)  # the same room for the answer as clamp_output leaves
         if budget >= 1024:
@@ -1413,6 +1539,7 @@ def fit_to_model(body: dict[str, Any], supports: dict[str, Any]) -> bool:
         else:
             removed = True
     body["messages"] = msgs
+    fit_new_claude(body)  # last: it reads the effort that is really sent
     return removed
 
 
@@ -1496,8 +1623,8 @@ class UsageLog:
         with self._lock:
             t = self.totals
             t["requests"] += 1
-            if int(row.get("status") or 0) >= 400:
-                t["errors"] += 1
+            status = int(row.get("status") or 0)
+            t["errors"] += int(status >= 400 and status != 499)  # a cancelled answer is not an error
             if isinstance(row.get("cleared_input_tokens"), int):
                 t["cleared_input_tokens"] += max(0, row["cleared_input_tokens"])
             buckets = [t] + [t[key].setdefault(name, {"requests": 0, **{f: 0 for f in self.FIELDS}})
@@ -1530,12 +1657,19 @@ class UsageLog:
 # HTTP server
 # ---------------------------------------------------------------------------
 
-ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
-               404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 529: "overloaded_error"}
+ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 402: "billing_error",
+               403: "permission_error", 404: "not_found_error", 409: "conflict_error", 413: "request_too_large",
+               429: "rate_limit_error", 504: "timeout_error", 529: "overloaded_error"}
 
 
 def anthropic_error(status: int, message: str) -> dict[str, Any]:
     return {"type": "error", "error": {"type": ERROR_TYPES.get(status, "api_error"), "message": message}}
+
+
+def events_end(data: bytearray, start: int) -> int:
+    """Where the last whole SSE event in `data` ends (at an empty line), 0 when none ends after `start`."""
+    lf, crlf = data.rfind(b"\n\n", start), data.rfind(b"\n\r\n", start)
+    return max(lf + 2 if lf >= 0 else 0, crlf + 3 if crlf >= 0 else 0)
 
 
 class Reject(Exception):
@@ -1545,6 +1679,10 @@ class Reject(Exception):
     def __init__(self, status: int, message: str, headers: Optional[dict[str, str]] = None, close: bool = False):
         super().__init__(message)
         self.status, self.message, self.headers, self.close = status, message, headers, close
+
+
+class ClientGone(ConnectionError):
+    """The client closed its connection, or stopped reading, before it had the whole answer."""
 
 
 def bad_body(status: int, message: str) -> Reject:
@@ -1685,6 +1823,11 @@ class UnixProxyServer(_ProxyConfig, socketserver.ThreadingMixIn, _UnixBase):  # 
                 pass
 
 
+# what the header parser reports for a line that is no header (it also checks MIME rules, which do not matter here)
+_HEADER_DEFECTS = (email.errors.MissingHeaderBodySeparatorDefect, email.errors.FirstHeaderLineIsContinuationDefect,
+                   email.errors.MisplacedEnvelopeHeaderDefect, email.errors.InvalidHeaderDefect)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = CLIENT_TIMEOUT  # for each read from and write to the client, not for the wait on Copilot
@@ -1714,6 +1857,20 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- one request -------------------------------------------------------
 
+    def parse_request(self) -> bool:
+        """The request line and headers. Whatever leaves unclear where this request ends also ends the connection,
+        or the rest of it would be read as a next request that a server in front has never seen."""
+        if not super().parse_request():
+            return False
+        if any(isinstance(d, _HEADER_DEFECTS) for d in self.headers.defects):
+            # a line that is no header hides every header after it, Content-Length included
+            self.send_error(400, "Malformed header line")
+            return False
+        if self.command != "POST" and (self.headers.get("Transfer-Encoding")
+                                       or self.headers.get("Content-Length", "0").strip() != "0"):
+            self.close_connection = True  # only POST routes read a body
+        return True
+
     def do_GET(self) -> None:
         self._handle(self._get)
 
@@ -1739,7 +1896,12 @@ class Handler(BaseHTTPRequestHandler):
         except Reject as exc:
             self.close_connection = self.close_connection or exc.close
             self._fail(exc.status, exc.message, exc.headers)
-        except ConnectionError as exc:  # the client or Copilot went away
+            if exc.close:
+                self._discard_rest()
+        except ClientGone as exc:  # part of the answer is out: anything after it would be read as its content
+            LOG.info("%s", exc)
+            self.close_connection = True
+        except ConnectionError as exc:  # Copilot went away, or the client before its answer began
             LOG.info("Connection error: %s", exc)
             self.close_connection = True
             self._fail(502, f"Upstream connection error: {exc}")
@@ -1753,8 +1915,26 @@ class Handler(BaseHTTPRequestHandler):
             for up in self._upstreams:
                 up.close()
 
+    def _discard_rest(self) -> None:
+        """Read and drop what the client is still sending, for a few seconds at most. Closing with data unread resets
+        the connection, and a client that sends its whole request first then never sees the 401 or 413."""
+        if self.headers.get("Content-Length", "0") == "0" and not self.headers.get("Transfer-Encoding"):
+            return  # no body: nothing is on its way
+        end = time.monotonic() + DISCARD_SECONDS
+        try:
+            self.connection.shutdown(socket.SHUT_WR)  # the answer is complete
+            while time.monotonic() < end:
+                self.connection.settimeout(max(0.01, end - time.monotonic()))
+                if not self.connection.recv(65536):
+                    break
+        except OSError:
+            pass  # the client is gone or silent
+
     def _path(self) -> str:
-        return urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"  # Claude Code adds ?beta=true
+        try:
+            return urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"  # Claude Code adds ?beta=true
+        except ValueError:  # "http://[": no such route, which is answered as for any other
+            return self.path
 
     def _check_access(self) -> None:
         """Block DNS rebinding (unexpected Host), cross-site browser requests (Origin not allowed) and, with
@@ -1771,11 +1951,11 @@ class Handler(BaseHTTPRequestHandler):
             reason = f"Origin '{origin}' not allowed (use --cors-origin)"
         elif from_other_site and not origin and "*" not in srv.cors_origins:
             reason = "Browser request from another site not allowed (use --cors-origin)"
-        elif srv.auth_token and self._path() not in ("/", "/health") and self.command != "OPTIONS" \
-                and not self._key_ok():
+        elif srv.auth_token and (self.command, self._path()) not in (("GET", "/"), ("GET", "/health")) \
+                and self.command != "OPTIONS" and not self._key_ok():
             status, reason = 401, "Missing or wrong proxy key (Authorization: Bearer <key> or x-api-key)"
         if reason:
-            raise Reject(status, reason, {"Connection": "close"}, close=True)
+            raise Reject(status, reason, close=True)
 
     def _key_ok(self) -> bool:
         want = self.server.auth_token.encode()
@@ -1808,8 +1988,10 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (extra or {}).items():
             if v:
                 self.send_header(k, v)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        self._write(body)
         self._answered = True
 
     def _send_json(self, status: int, body: Any, extra: Optional[dict[str, str]] = None) -> None:
@@ -1826,10 +2008,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chunk(self, data: bytes) -> None:
         if data:
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self._write(b"%x\r\n%s\r\n" % (len(data), data))
+
+    def end_headers(self) -> None:
+        try:
+            super().end_headers()
+        except OSError as exc:
+            raise ClientGone(f"client gone: {exc}") from exc
+
+    def _write(self, data: bytes) -> None:
+        """Send part of an answer, in pieces: the client timeout counts for one write, not for one silence, so a
+        large answer to a client that reads slowly but steadily would be cut off."""
+        try:
+            for i in range(0, len(data), WRITE_SIZE):
+                self.wfile.write(data[i:i + WRITE_SIZE])
+        except OSError as exc:
+            raise ClientGone(f"client gone: {exc}") from exc
 
     def _end_chunks(self) -> None:
-        self.wfile.write(b"0\r\n\r\n")
+        self._write(b"0\r\n\r\n")
         self._answered = True
 
     def _fail(self, status: int, message: str, headers: Optional[dict[str, str]] = None) -> None:
@@ -1852,24 +2049,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def _relay(self, up: UpstreamResponse, on_data: Callable[[dict[str, Any]], None],
                marks: tuple[bytes, ...] = (b'"usage"',)) -> None:
-        """Forward Copilot's SSE stream unchanged, in the pieces it arrives in. `on_data` gets the JSON of every
+        """Forward Copilot's SSE stream unchanged, in the pieces it arrives in, as far as they are whole events: if
+        Copilot breaks off, the error event must not end up inside half an event. `on_data` gets the JSON of every
         `data:` line that contains one of `marks` (the lines with the token counts)."""
-        def scan(lines: list[bytes]) -> None:
-            for line in lines:
+        def forward(data: bytes) -> None:
+            self._chunk(data)
+            for line in data.split(b"\n") if any(m in data for m in marks) else ():
                 if line.startswith(b"data:") and any(m in line for m in marks):
                     on_data(_json_object(line[5:]))
 
         self._begin_sse()
-        tail = b""
+        held = bytearray()  # the event that is not complete yet
         for block in up.blocks():
-            self._chunk(block)
-            data = tail + block
-            if any(m in data for m in marks):
-                *lines, tail = data.split(b"\n")
-                scan(lines)
-            else:  # no line in it has a mark: keep only the unfinished last line
-                tail = data[data.rfind(b"\n") + 1:]
-        scan([tail])
+            held += block
+            # only the new part is searched, or an event of some MB in small pieces takes seconds
+            end = events_end(held, max(0, len(held) - len(block) - 2))
+            if end:
+                forward(bytes(held[:end]))
+                del held[:end]
+        forward(bytes(held))
         self._end_chunks()
 
     # -- request -----------------------------------------------------------
@@ -1886,7 +2084,7 @@ class Handler(BaseHTTPRequestHandler):
         """Decides how the body is framed, then reads it: _read_chunked or _read_sized."""
         codings = [t.strip().lower() for h in (self.headers.get_all("Transfer-Encoding") or []) for t in h.split(",")]
         lengths = {v.strip() for v in (self.headers.get_all("Content-Length") or [])}
-        if codings and codings[-1] != "chunked":
+        if codings and codings != ["chunked"]:
             raise bad_body(400, "Unsupported Transfer-Encoding")
         if codings and lengths:  # two ways to find the end of the body: a server in front could pick the other
             raise bad_body(400, "Content-Length and Transfer-Encoding together")
@@ -1901,7 +2099,7 @@ class Handler(BaseHTTPRequestHandler):
         value = lengths.pop()
         if lengths or not (value.isascii() and value.isdigit()):  # two different values, or not a number
             raise bad_body(400, "Bad Content-Length")
-        if int(value) > MAX_BODY:
+        if len(value) > 15 or int(value) > MAX_BODY:  # int() refuses a number of thousands of digits
             raise bad_body(413, f"Request body over {MAX_BODY} bytes")
         raw = self.rfile.read(int(value))
         if len(raw) != int(value):
@@ -1910,20 +2108,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_chunked(self) -> bytes:
         """A body sent with Transfer-Encoding: chunked, then its trailers."""
-        parts, total = [], 0
+        body = bytearray()  # not a list of chunks: tiny ones would take 70 times their size in memory
         while True:
             size = chunk_size(self.rfile.readline(1024))
             if size == 0:
                 break
-            total += size
-            if total > MAX_BODY:
+            if len(body) + size > MAX_BODY:
                 raise bad_body(413, f"Request body over {MAX_BODY} bytes")
             data = self.rfile.read(size)
             if len(data) != size or self.rfile.readline(8) != b"\r\n":
                 raise bad_body(400, "Truncated chunked body")
-            parts.append(data)
+            body += data
         self._skip_trailers()
-        return b"".join(parts)
+        return bytes(body)
 
     def _skip_trailers(self) -> None:
         """Read past the trailer lines that may follow the last chunk."""
@@ -1947,12 +2144,25 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def _guard(self, summary: str) -> None:
+        asked = time.monotonic()
         ok, wait = self.server.guard.check(summary)
         if not ok and wait is None:
             raise Reject(403, "Request rejected by manual approval.")
         if not ok:
             raise Reject(429, f"Local rate limit. Retry after {wait:.1f}s.",
                          {"Retry-After": str(max(1, math.ceil(wait)))})
+        if time.monotonic() - asked > 0.05 and self._client_left():  # it had to wait, with -w or --manual
+            raise ClientGone("the client left while its request was waiting; not sent to Copilot")
+
+    def _client_left(self) -> bool:
+        """Whether the client has closed its connection, or its sending side, which looks the same from here."""
+        try:
+            return bool(select.select([self.connection], [], [], 0)[0]) \
+                and not self.connection.recv(1, socket.MSG_PEEK)
+        except ConnectionError:
+            return True
+        except (OSError, ValueError):  # cannot tell
+            return False
 
     # -- Copilot -----------------------------------------------------------
 
@@ -1961,17 +2171,16 @@ class Handler(BaseHTTPRequestHandler):
         """POST to Copilot. Retries once on 401 (token refresh) and up to RETRIES times on 429/5xx, before any
         byte reaches the client, so Claude Code does not re-send the whole prompt after a long backoff."""
         body = _dumps(payload)
-        refreshed = force = False
+        refused: Optional[str] = None
         retries = 0
         while True:
-            token, base = self.server.tm.get_token(force_refresh=force)
-            force = False
+            token, base = self.server.tm.get_token(refused=refused)
             headers = {**self.server.tm.copilot_headers(token, agent, vision), **(extra_headers or {})}
             up = UPSTREAM.post(base, path, headers, body)
             self._upstreams.append(up)
             wait = None
-            if up.status == 401 and not refreshed:
-                refreshed = force = True
+            if up.status == 401 and refused is None:
+                refused = token
                 wait = 0.0
                 LOG.warning("Copilot 401; refreshing token and retrying")
             elif up.status in RETRY_STATUSES and retries < RETRIES:
@@ -1997,11 +2206,25 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _passthrough_headers(up: UpstreamResponse) -> dict[str, str]:
-        """Upstream headers worth keeping on errors: Claude Code backs off on retry-after."""
-        return {k: up.header(k) for k in ("retry-after", "x-request-id", "request-id")}
+        """Upstream headers worth keeping on errors: Claude Code reads the first two to decide on a retry."""
+        return {k: up.header(k) for k in ("retry-after", "x-should-retry", "x-request-id", "request-id")}
 
     def _record(self, log: dict[str, Any], started: float, status: int, usage: Any = None) -> None:
         self.server.usage.record(**log, status=status, usage=usage, ms=int((time.monotonic() - started) * 1000))
+
+    def _record_stream(self, send: Callable[[], None], log: dict[str, Any], started: float,
+                       usage: dict[str, int]) -> None:
+        """Run `send`, which streams the answer and fills `usage`, and record the request also when it breaks off:
+        Copilot has counted its tokens. Status 499: the client left; 502: Copilot failed."""
+        status = 502
+        try:
+            send()
+            status = 200
+        except ClientGone:
+            status = 499
+            raise
+        finally:
+            self._record(log, started, status, dict(usage))
 
     # -- routes ------------------------------------------------------------
 
@@ -2146,8 +2369,7 @@ class Handler(BaseHTTPRequestHandler):
             holder = _dict_get(ev, "message") if ev.get("type") == "message_start" else ev
             usage.update({k: v for k, v in _dict_get(holder, "usage").items() if isinstance(v, int) and v})
 
-        self._relay(up, scan, (b'"usage"', b'"context_management"'))
-        self._record(log, started, 200, usage)
+        self._record_stream(lambda: self._relay(up, scan, (b'"usage"', b'"context_management"')), log, started, usage)
 
     def _messages_translated(self, payload: dict[str, Any], requested: str, model: str, stream: bool) -> None:
         """Send the request as /chat/completions and translate the answer back, streamed or whole."""
@@ -2166,7 +2388,8 @@ class Handler(BaseHTTPRequestHandler):
             self._record(log, started, up.status)
             raise self._translated_reject(up, model)
         if stream:
-            self._translated_stream(up, requested or model, log, started)
+            tr = StreamTranslator(requested or model)
+            self._record_stream(lambda: self._translated_stream(up, tr), log, started, tr.usage)
         else:
             self._translated_whole(up, requested or model, log, started)
 
@@ -2193,9 +2416,8 @@ class Handler(BaseHTTPRequestHandler):
         self._record(log, started, 200, out["usage"])
         self._send_json(200, out)
 
-    def _translated_stream(self, up: UpstreamResponse, model: str, log: dict[str, Any], started: float) -> None:
-        """Translate a /chat/completions stream to Anthropic SSE events. `model`: the name the client used."""
-        tr = StreamTranslator(model)
+    def _translated_stream(self, up: UpstreamResponse, tr: StreamTranslator) -> None:
+        """Translate a /chat/completions stream to Anthropic SSE events."""
         self._begin_sse()
         done = False
         for line in up.lines():  # read to the end even after [DONE], so the connection can be used again
@@ -2208,31 +2430,39 @@ class Handler(BaseHTTPRequestHandler):
             chunk = _json_object(data)
             if chunk.get("error"):
                 raise stream_error(chunk["error"])
-            self._chunk(b"".join(tr.feed(chunk)))
-        if not (done or tr.finish_seen):
+            self._chunk(b"".join(tr.with_ping(tr.feed(chunk))))
+        if not (done or tr.finish):
             raise UpstreamError("Copilot closed the stream before the answer was complete")
         self._chunk(b"".join(tr.finalize()))
         self._end_chunks()
-        self._record(log, started, 200, dict(tr.usage))
 
     def _count_tokens(self) -> None:
         payload = self._read_json()
         check_messages_request(payload)
         model = self.server.catalog.resolve_model(str(payload.get("model") or ""))
-        if self.server.count_native(model):
-            body = {k: payload[k] for k in ("system", "messages", "tools", "tool_choice", "thinking") if k in payload}
-            body["model"] = model
-            try:
-                up = self._copilot("/v1/messages/count_tokens", body, False, anthropic_flags(body)[1],
-                                   self._native_headers())
-                count = _json_object(up.body()).get("input_tokens")
-                if up.status == 200 and isinstance(count, int):
-                    self._send_json(200, {"input_tokens": count})
-                    return
-                LOG.warning("native count_tokens failed (%s); using the estimate", up.status)
-            except (OSError, http.client.HTTPException, UpstreamError) as exc:
-                LOG.warning("native count_tokens error: %s; using the estimate", exc)
-        self._send_json(200, {"input_tokens": estimate_tokens(payload)})
+        # --manual: nothing goes to Copilot unasked, and a question for every count would make the option unusable
+        ask = self.server.count_native(model) and not self.server.guard.manual_approval
+        count = self._native_count(payload, model) if ask else None
+        self._send_json(200, {"input_tokens": estimate_tokens(payload) if count is None else count})
+
+    def _native_count(self, payload: dict[str, Any], model: str) -> Optional[int]:
+        """Copilot's own token count, None when it gives none."""
+        fields = ("system", "messages", "tools", "tool_choice", "thinking")
+        body: dict[str, Any] = {**{k: payload[k] for k in fields if k in payload}, "model": model}
+        # fitted like the request it stands for, or Copilot refuses it and the count is only an estimate
+        body["max_tokens"] = payload.get("max_tokens") or 32000  # read by fit_to_model; not a field of this route
+        removed = fit_to_model(body, self.server.catalog.supports(model))
+        del body["max_tokens"]
+        try:
+            up = self._copilot("/v1/messages/count_tokens", body, False, anthropic_flags(body)[1],
+                               self._native_headers(without_per_turn=removed))
+            count = _json_object(up.body()).get("input_tokens")
+            if up.status == 200 and isinstance(count, int):
+                return count
+            LOG.warning("native count_tokens failed (%s); using the estimate", up.status)
+        except (OSError, http.client.HTTPException, UpstreamError) as exc:
+            LOG.warning("native count_tokens error: %s; using the estimate", exc)
+        return None
 
     def _openai_route(self, upstream: str) -> None:
         """OpenAI-format pass-through (/chat/completions, /responses), streaming kept byte for byte."""
@@ -2266,8 +2496,7 @@ class Handler(BaseHTTPRequestHandler):
                 usage.clear()
                 usage.update(openai_usage(u))
 
-        self._relay(up, scan)
-        self._record(log, started, 200, usage)
+        self._record_stream(lambda: self._relay(up, scan), log, started, usage)
 
     def _embeddings(self) -> None:
         self._anthropic = False
@@ -2327,6 +2556,7 @@ def claude_code_env(base: str, catalog: ModelCatalog, primary: Optional[str], sm
         # Auto mode: Copilot rejects the server-side review (400 "safeguards: Extra inputs are not permitted",
         # measured), so Claude Code would fall back to its own classifier after a failed request and a notice.
         # 0 = use its own classifier from the start. Each checked action is then one more model request.
+        # Claude Code ignores the 0 from 2027-02-16 on (code.claude.com/docs/en/auto-mode-classifier-billing).
         "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
     }
     window = catalog.max_prompt_tokens(sonnet)
@@ -2445,7 +2675,8 @@ def reexec_sandboxed(args: argparse.Namespace) -> None:
                              "not running inside the sandbox")
         return
     if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
-        raise SystemExit("--sandbox-self needs macOS sandbox-exec. On Linux, run the proxy under bwrap; see README.")
+        raise SystemExit("--sandbox-self needs macOS sandbox-exec. On Linux, run the proxy under bwrap; see "
+                         "docs/getting-started.md, The sandbox setup.")
     profile = self_sandbox_profile(args)
     # create the writable directories now: inside the sandbox their missing parents cannot be created
     private_dir(Path(args.token_file).expanduser().absolute().parent)
@@ -2571,8 +2802,14 @@ def print_banner(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatal
 
 def check_start_args(args: argparse.Namespace) -> None:
     """What argparse cannot check for `start`: a value from the environment, a platform without Unix sockets."""
-    if args.context_edit not in CONTEXT_EDIT_MODES:  # an env default is not checked by argparse
-        raise SystemExit(f"--context-edit / COPILOT_PROXY_CONTEXT_EDIT must be one of {', '.join(CONTEXT_EDIT_MODES)}")
+    for names, value, allowed in (
+            ("--context-edit / COPILOT_PROXY_CONTEXT_EDIT", args.context_edit, CONTEXT_EDIT_MODES),
+            ("--mode / COPILOT_PROXY_MODE", args.mode, ROUTE_MODES),
+            ("--count-tokens / COPILOT_PROXY_COUNT_TOKENS", args.count_tokens, COUNT_MODES)):
+        if value not in allowed:  # an env default is not checked by argparse
+            raise SystemExit(f"{names} must be one of {', '.join(allowed)}")
+    if args.auth_token is not None and not args.auth_token.strip():  # for example from a failed $(...)
+        raise SystemExit("--auth-token / COPILOT_PROXY_AUTH_TOKEN is empty: give a key, or unset it to run without one")
     if args.unix_socket and not hasattr(socketserver, "UnixStreamServer"):
         raise SystemExit("--unix-socket is not available on this platform")
 
@@ -2585,7 +2822,7 @@ def tcp_server(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatalog
                          "can reach the port could use your Copilot account. Add --auth-token auto.")
     try:
         server = ProxyServer((args.host, args.port), tm, catalog, guard, args.show_token, **kw)
-    except OSError as exc:
+    except (OSError, OverflowError) as exc:  # OverflowError: a port above 65535
         raise SystemExit(f"copilot_proxy: cannot listen on {args.host}:{args.port}: {exc}")
     shown = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
     # Our own local listener: plain HTTP by design (http.server has no TLS), so Sonar S5332 does not apply.
@@ -2644,9 +2881,10 @@ def cmd_start(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="copilot_proxy.py",
                                 description="Standard-library proxy: Claude Code CLI -> GitHub Copilot.")
-    p.add_argument("--token-file", default=str(default_token_path()),
+    # expanduser: the shell leaves the ~ in --token-file=~/x as it is
+    p.add_argument("--token-file", default=str(default_token_path()), type=os.path.expanduser,
                    help="GitHub OAuth token file (default: ~/.local/share/copilot-api/github_token)")
-    p.add_argument("--copilot-config-dir", default=str(default_copilot_config_dir()),
+    p.add_argument("--copilot-config-dir", default=str(default_copilot_config_dir()), type=os.path.expanduser,
                    help="Copilot editor login directory to reuse (default: ~/.config/github-copilot)")
     p.add_argument("--no-copilot-config", action="store_true", help="Do not reuse the Copilot editor login")
     p.add_argument("--use-env-token", action="store_true", help="Allow GH_TOKEN/GITHUB_TOKEN as the GitHub token")
@@ -2677,11 +2915,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="extra Host header value to accept, e.g. a hostname that points at this machine (repeatable)")
     s.add_argument("--subagent-model", default=None,
                    help="model for Claude Code subagents in the printed env (default: the haiku model)")
-    s.add_argument("--mode", choices=("auto", "native", "translate"),
+    s.add_argument("--mode", choices=ROUTE_MODES,
                    default=os.environ.get("COPILOT_PROXY_MODE", "auto"),
                    help="auto: native /v1/messages pass-through for models that list it (keeps prompt caching), "
                         "else translate to /chat/completions")
-    s.add_argument("--count-tokens", choices=("auto", "native", "estimate"),
+    s.add_argument("--count-tokens", choices=COUNT_MODES,
                    default=os.environ.get("COPILOT_PROXY_COUNT_TOKENS", "auto"),
                    help="auto: exact count from Copilot when the model supports it, else a local estimate")
     s.add_argument("--usage-log", default=os.environ.get("COPILOT_PROXY_USAGE_LOG"),
@@ -2726,6 +2964,8 @@ def main() -> None:
     except (UpstreamError, OSError) as exc:  # no network, login refused, port in use: one line, no traceback
         LOG.debug("failed", exc_info=True)
         raise SystemExit(f"copilot_proxy: {exc}")
+    except KeyboardInterrupt:  # Ctrl+C before the proxy listens, for example while waiting for the device login
+        raise SystemExit("\ncopilot_proxy: stopped") from None
 
 
 if __name__ == "__main__":

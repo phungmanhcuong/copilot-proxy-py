@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 import copilot_proxy as cp
+from tests import helpers
 from tests.helpers import (
     CHAT,
     NATIVE,
@@ -194,3 +195,45 @@ def test_unix_socket_in_use_or_not_a_socket_is_left_alone(base: str, short_tmp: 
     with pytest.raises(SystemExit, match="exists and is not a socket; refusing to replace it"):
         unix_server(path, base)
     assert path.read_text() == "a file of the user"
+
+
+def test_request_whose_client_left_the_queue_is_not_sent(base: str) -> None:
+    p = start_proxy(base)
+    p.guard = cp.RequestGuard(0.4, wait_on_limit=True, manual_approval=False)
+    mark = len(STATE["seen"])
+    assert call(p, "POST", "/v1/messages", msg())[0] == 200
+    body = json.dumps(msg()).encode()
+    head = b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body)
+    with socket.create_connection(p.server_address, timeout=10) as s:  # has to wait, and leaves
+        s.sendall(head + body)
+        time.sleep(0.1)
+    assert call(p, "POST", "/v1/messages", msg())[0] == 200  # waits its turn behind that one
+    assert len(seen_since(mark)) == 2, "Copilot got a prompt nobody waits for any more"
+
+
+def test_slow_reader_gets_a_whole_answer_and_a_stopped_one_no_second_answer(
+    base: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    size = 24 * 2**20
+    monkeypatch.setitem(helpers.OTHER_ROUTES, "/embeddings", (200, {"data": "y" * size}))
+    monkeypatch.setattr(cp.Handler, "timeout", 0.5)
+    p = start_proxy(base)
+
+    def read(pause: float, stop_for: float) -> bytes:
+        got = bytearray()
+        with socket.create_connection(p.server_address, timeout=5) as s:
+            s.sendall(b"POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+            got += s.recv(65536)
+            time.sleep(stop_for)
+            while len(got) < size:
+                data = s.recv(262144)
+                if not data:
+                    break
+                got += data
+                time.sleep(pause)
+        return bytes(got)
+
+    steady = read(pause=0.01, stop_for=0)  # takes about a second, twice the timeout, but is never silent
+    stopped = read(pause=0, stop_for=1)
+    assert (len(steady) >= size, steady.count(b"HTTP/1.1 ")) == (True, 1)
+    assert (len(stopped) < size, stopped.count(b"HTTP/1.1 ")) == (True, 1), "an error written into the answer"

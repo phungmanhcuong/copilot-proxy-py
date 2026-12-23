@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import socket
+import time
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+import copilot_proxy as cp
 from tests.helpers import (
     CHAT,
     CHAT_SSE,
@@ -116,9 +122,11 @@ def test_native_limits_and_headers(base: str) -> None:
     big = msg(max_tokens=100000, thinking={"type": "enabled", "budget_tokens": 80000})
     call(p, "POST", "/v1/messages", big)
     sent = STATE["seen"][-1][1]
-    assert (sent["max_tokens"], sent["thinking"]["budget_tokens"], sent["model"]) == (64000, 62976, NATIVE), (
-        "P13 native: max_tokens and thinking budget kept inside the model limit"
+    assert (sent["max_tokens"], sent["thinking"], sent["model"]) == (64000, {"type": "adaptive"}, NATIVE), (
+        "P13 native: max_tokens kept inside the model limit"
     )
+    cp.clamp_output(big, 64000)  # a model that takes a fixed budget
+    assert (big["max_tokens"], big["thinking"]["budget_tokens"]) == (64000, 62976), "P13 budget kept below max_tokens"
     hdr = {"anthropic-beta": "a-1, b-2", "anthropic-version": "2023-06-01", "x-secret": "no"}
     call(p, "POST", "/v1/messages", msg(), headers=hdr)
     up = {k.lower(): v for k, v in STATE["seen"][-1][2].items()}
@@ -157,6 +165,44 @@ def test_stats(base: str) -> None:
     )
 
 
+def test_stats_count_streams_that_break_off(base: str, tmp_path: Path) -> None:
+    log = tmp_path / "usage.jsonl"
+    p = start_proxy(base, usage=cp.UsageLog(str(log)))
+    STATE["script"] = ["dies-in-an-event", "stream-cut", "long-tool-call"]
+    call(p, "POST", "/v1/messages", msg(stream=True))
+    call(p, "POST", "/v1/messages", msg(CHAT, stream=True))
+    body = json.dumps({"model": CHAT, "messages": USER, "stream": True}).encode()
+    with socket.create_connection(p.server_address, timeout=10) as s:  # this client leaves
+        head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n"
+        s.sendall(head % len(body) + body)
+        assert s.recv(65536).startswith(b"HTTP/1.1 200")
+    end = time.monotonic() + 5
+    while p.usage.snapshot()["requests"] < 3 and time.monotonic() < end:
+        time.sleep(0.02)
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [(r["route"], r["status"], r["usage"]["input_tokens"]) for r in rows] == [
+        ("native", 502, 7),
+        ("translate", 502, 0),
+        ("chat/completions", 499, 0),
+    ]
+    assert (p.usage.snapshot()["requests"], p.usage.snapshot()["errors"]) == (3, 2)
+
+
+def test_client_that_left_before_the_answer_began_is_recorded_as_gone(
+    base: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def gone(*_args: Any) -> None:
+        raise ConnectionResetError(104, "Connection reset by peer")
+
+    end = BaseHTTPRequestHandler.end_headers
+    p = start_proxy(base, usage=cp.UsageLog(None))
+    rows: list[dict[str, Any]] = []
+    monkeypatch.setattr(p.usage, "record", lambda **row: rows.append(row))
+    monkeypatch.setattr(BaseHTTPRequestHandler, "end_headers", lambda self: gone() if self.server is p else end(self))
+    call(p, "POST", "/v1/messages", msg(stream=True))
+    assert [row["status"] for row in rows] == [499]
+
+
 def test_count_tokens_falls_back_to_the_estimate(base: str) -> None:
     p = start_proxy(base)
     count = {"model": NATIVE, "messages": [{"role": "user", "content": "x" * 370}]}
@@ -166,6 +212,18 @@ def test_count_tokens_falls_back_to_the_estimate(base: str) -> None:
     unreachable = call(p, "POST", "/v1/messages/count_tokens", count)
     assert (refused[0], unreachable[0]) == (200, 200)
     assert 100 < json.loads(refused[2])["input_tokens"] == json.loads(unreachable[2])["input_tokens"] < 120
+
+
+def test_token_count_is_answered_once_when_the_client_has_left(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[Any] = []
+
+    def gone(_self: Any, _status: int, body: Any, _extra: Any = None) -> None:
+        sent.append(body)
+        raise cp.ClientGone("client gone")
+
+    monkeypatch.setattr(cp.Handler, "_send_json", gone)
+    call(start_proxy(base), "POST", "/v1/messages/count_tokens", {"model": NATIVE, "messages": USER})
+    assert sent == [{"input_tokens": 42}]
 
 
 def test_a_bug_in_the_proxy_is_answered_with_500(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,3 +243,36 @@ def test_a_bug_in_the_proxy_is_answered_with_500(base: str, monkeypatch: pytest.
     assert (openai[0], json.loads(openai[2])["error"]["message"]) == (500, "Proxy error: RuntimeError: catalog broke")
     assert "Traceback" in log.getvalue()  # the operator sees where it happened
     assert call(p, "GET", "/health")[0] == 200
+
+
+def test_client_hears_pings_while_a_tool_call_is_held_back(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cp, "PING_SECONDS", 0.0, raising=False)
+    _, _, b = call(start_proxy(base), "POST", "/v1/messages", msg(CHAT, stream=True))
+    names = [e for e, _ in events(b)]
+    assert names.index("content_block_delta") < names.index("ping") < len(names) - 1
+    monkeypatch.setattr(cp, "PING_SECONDS", 5.0, raising=False)
+    _, _, b = call(start_proxy(base), "POST", "/v1/messages", msg(CHAT, stream=True))
+    assert "ping" not in [e for e, _ in events(b)]
+
+
+def test_cancelled_client_ends_a_long_tool_call_upstream(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cp, "PING_SECONDS", 0.05, raising=False)
+    proxy = start_proxy(base)
+    STATE["script"] = ["long-tool-call"]
+    body = json.dumps(msg(CHAT, stream=True)).encode()
+    with socket.create_connection(proxy.server_address, timeout=10) as s:
+        s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        assert s.recv(65536).startswith(b"HTTP/1.1 200")
+    seen = -1
+    while seen != STATE["pieces"]:  # until Copilot stops sending
+        seen = STATE["pieces"]
+        time.sleep(0.2)
+    assert seen < 250, "Copilot kept writing the whole answer for a client that was gone"
+
+
+def test_manual_approval_keeps_token_counts_local(base: str) -> None:
+    p = start_proxy(base)
+    p.guard = cp.RequestGuard(None, False, manual_approval=True)
+    start = len(STATE["seen"])
+    s, _, b = call(p, "POST", "/v1/messages/count_tokens", {"model": NATIVE, "messages": USER})
+    assert (s, json.loads(b)["input_tokens"] != 42, STATE["seen"][start:]) == (200, True, [])

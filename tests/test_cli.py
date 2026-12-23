@@ -143,6 +143,19 @@ def test_main_runs_the_command_and_reports_errors_in_one_line(
         cp.main()
 
 
+def test_ctrl_c_while_waiting_for_the_login_is_no_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupted(*_args: Any, **_kw: Any) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cp, "run_device_auth_flow", interrupted)
+    monkeypatch.setattr(sys, "argv", ["copilot_proxy.py", "auth"])
+    try:
+        with pytest.raises(SystemExit, match="copilot_proxy: stopped"):
+            cp.main()
+    except KeyboardInterrupt:  # would end the whole test run
+        pytest.fail("Ctrl+C came through")
+
+
 def test_main_needs_a_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(sys, "argv", ["copilot_proxy.py"])
     with pytest.raises(SystemExit) as exit_info:
@@ -380,6 +393,25 @@ def test_start_checks_before_anything_runs(monkeypatch: pytest.MonkeyPatch) -> N
         cp.check_start_args(parse("start", "--unix-socket", "/run/p.sock"))
 
 
+def test_values_from_the_environment_are_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    # COPILOT_PROXY_MODE=natve started, and sent every request over the translated route without a word
+    for name, message in (("MODE", "--mode / COPILOT_PROXY_MODE must be one of auto, native, translate"),
+                          ("COUNT_TOKENS", "COPILOT_PROXY_COUNT_TOKENS must be one of auto, native, estimate"),
+                          ("CONTEXT_EDIT", "COPILOT_PROXY_CONTEXT_EDIT must be one of off, tools")):
+        with monkeypatch.context() as env:
+            env.setenv(f"COPILOT_PROXY_{name}", "natve")
+            with pytest.raises(SystemExit, match=message):
+                cp.check_start_args(parse("start"))
+    monkeypatch.setenv("COPILOT_PROXY_AUTH_TOKEN", " ")  # a key was asked for: never start open to all instead
+    with pytest.raises(SystemExit, match="COPILOT_PROXY_AUTH_TOKEN is empty"):
+        cp.check_start_args(parse("start"))
+
+
+def test_port_out_of_range_is_one_line() -> None:
+    with pytest.raises(SystemExit, match="cannot listen on 127.0.0.1:70000"):
+        cp.build_server(parse("start", "-p", "70000"), *[None] * 4)
+
+
 def test_build_server_on_every_interface_warns(base: str) -> None:
     tm = FakeTokens(base)
     args = parse("start", "-H", "0.0.0.0", "-p", "0", "--auth-token", "k", "--context-edit", "off", "--mode", "native")
@@ -520,3 +552,11 @@ def test_sandbox_self_starts_the_proxy_again_under_sandbox_exec(
     modes = [stat.S_IMODE((tmp_path / name).stat().st_mode) for name in ("login", "run")]
     assert (modes, (tmp_path / "log").is_dir()) == ([0o700, 0o700], True)
     assert "sandbox profile: (version 1)" in log.getvalue()
+
+
+def test_home_directory_sign_in_the_login_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the login is saved where the printed sandbox settings protect it, not in a directory called "~"
+    monkeypatch.setenv("HOME", "/home/me")
+    args = parse("--token-file=~/x/token", "--copilot-config-dir=~/cfg", "start")
+    assert (args.token_file, args.copilot_config_dir) == ("/home/me/x/token", "/home/me/cfg")
+    assert set(cp.secret_paths(args)) >= {args.token_file, args.copilot_config_dir}

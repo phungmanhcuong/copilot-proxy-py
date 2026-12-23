@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import time
 from typing import Any
 
 import pytest
@@ -145,3 +146,30 @@ def test_unread_trailers_end_the_connection(base: str) -> None:
     assert (few.count(b"HTTP/1.1 200"), many.count(b"HTTP/1.1 200")) == (2, 1), (
         "after 64 trailer lines the answer is sent and the connection is not used again"
     )
+
+
+def test_refusal_reaches_a_client_that_sends_its_whole_body_first(base: str) -> None:
+    p = start_proxy(base)
+    p.auth_token = "K"
+    big = b"x" * 5_000_000
+    refused = call(p, "POST", "/v1/messages", big)  # call() gives 0 when the connection breaks
+    too_large = call(p, "POST", "/v1/messages", big, {"x-api-key": "K", "Content-Length": str(cp.MAX_BODY + 1)})
+    assert (refused[0], too_large[0]) == (401, 413)
+
+
+def test_refused_request_without_a_body_is_closed_at_once(base: str) -> None:
+    p = start_proxy(base)
+    p.auth_token = "K"
+    with socket.create_connection(p.server_address, timeout=2) as s:  # the client keeps its side open
+        s.sendall(b"GET /stats HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        while s.recv(65536):
+            pass
+        s.settimeout(0.5)
+        with pytest.raises(OSError):  # closed, not only its sending side: writing fails
+            for _ in range(20):
+                s.sendall(b"x")
+                time.sleep(0.02)
+
+
+def test_unreadable_request_target_gets_an_answer(base: str) -> None:
+    assert raw_call(start_proxy(base), b"GET http://[ HTTP/1.1\r\nHost: localhost\r\n\r\n") == 404
