@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import copilot_proxy as cp
 from tests import helpers
-from tests.helpers import STATE, call, msg, seen_since, start_proxy, tool_history
+from tests.helpers import NATIVE, NATIVE_ANSWER, STATE, call, msg, seen_since, start_proxy, tool_history
 
 
 def keep(n: int, mode: str = "tools", **extra: Any) -> Any:
@@ -124,3 +126,115 @@ def test_cleared_tokens_of_a_whole_answer_are_recorded(base: str, monkeypatch: p
     p = start_proxy(base)
     assert call(p, "POST", "/v1/messages", msg())[0] == 200
     assert p.usage.snapshot()["cleared_input_tokens"] == 700
+
+
+@pytest.mark.usefixtures("default_steps")
+@pytest.mark.parametrize("stream", [True, False])
+def test_fixed_keep_once_the_server_holds_the_cleared_part(
+    base: str, stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Anthropic's API sets the cleared part where the trigger was passed (here after 21 tool uses) and leaves it. A
+    `keep` that grows with every turn then moves it every time, and the whole prompt is written to the cache again."""
+    kept: list[int] = []
+
+    def messages(self: Any, body: dict[str, Any], _step: str) -> None:
+        kept.append(body["context_management"]["edits"][0]["keep"]["value"])
+        edit = {"type": "clear_tool_uses_20250919", "cleared_input_tokens": 9, "cleared_tool_uses": 21 - kept[-1]}
+        done = {"context_management": {"applied_edits": [edit]}, "usage": {"output_tokens": 3}}
+        if body.get("stream"):
+            self._sse(["event: message_delta\ndata: " + json.dumps({"type": "message_delta", **done}) + "\n\n"])
+        else:
+            self._json(200, {**NATIVE_ANSWER, **done})
+
+    monkeypatch.setattr(helpers.Upstream, "_messages", messages)
+    STATE["models"] = [*helpers.MODELS, {**helpers.MODELS[0], "id": "claude-opus-5.5"}]
+    p = start_proxy(base)
+    p.context_edit = "tools"
+    for n in (21, 22, 23, 24, 25, 33):
+        assert call(p, "POST", "/v1/messages", msg(messages=tool_history(n), stream=stream))[0] == 200
+    # 21: all but the 11 kept were cleared, as asked. 22: 9 were cleared, not 10, so the server holds its point
+    assert kept == [11, 12, 3, 3, 3, 3]
+    # another model may be served by another server: it starts with the steps
+    call(p, "POST", "/v1/messages", msg("claude-opus-5.5", messages=tool_history(25), stream=stream))
+    assert kept[6:] == [5]
+
+
+@pytest.mark.usefixtures("default_steps")
+def test_steps_again_when_the_server_clears_anew_on_every_turn(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    kept: list[int] = []
+
+    def messages(self: Any, body: dict[str, Any], _step: str) -> None:
+        kept.append(body["context_management"]["edits"][0]["keep"]["value"])
+        uses = len(body["messages"]) // 2
+        cleared = uses - kept[-1] if uses >= 24 else 0
+        edit = {"type": "clear_tool_uses_20250919", "cleared_input_tokens": 9, "cleared_tool_uses": cleared}
+        self._json(200, {**NATIVE_ANSWER, "context_management": {"applied_edits": [edit]}})
+
+    monkeypatch.setattr(helpers.Upstream, "_messages", messages)
+    p = start_proxy(base)
+    p.context_edit = "tools"
+    p.steady_clearing[NATIVE] = 0
+    # a session that ends on a clearing, then a new one, not yet over the trigger, up to its first: that is normal
+    for n in (24, 14, 24, 14):
+        call(p, "POST", "/v1/messages", msg(messages=tool_history(n)))
+    for n in range(24, 29):
+        call(p, "POST", "/v1/messages", msg(messages=tool_history(n)))
+    assert kept == [3, 3, 3, 3] + [3, 3, 6, 7, 8]
+
+
+def clearings(edits: list[dict[str, Any]], own: int, result: int) -> int:
+    """How often Anthropic's API clears in a session (its rule, asked with count_tokens, 2026-12): it replays the
+    conversation, clears all but `keep` results where the prompt passes the trigger, and then leaves that part alone.
+    `own`: tokens the model wrote itself, never cleared. `result`: tokens of each tool result. One edit per turn."""
+    times = cleared = 0
+    for turn, edit in enumerate(edits, 1):
+        more = turn - edit["keep"]["value"] - cleared
+        if own + (turn - cleared) * result > edit["trigger"]["value"] and more > 0 \
+                and more * result >= edit.get("clear_at_least", {"value": 0})["value"]:
+            times, cleared = times + 1, cleared + more
+    return times
+
+
+@pytest.mark.usefixtures("default_steps")
+def test_a_clearing_has_to_be_worth_a_new_cache() -> None:
+    def session(model: str, own: int, **known: bool) -> int:
+        edits = [cp.context_management_for({"model": model, "messages": tool_history(n)}, "tools", True, **known)
+                 for n in range(4, 60)]
+        return clearings([{"keep": {"value": 99}, "trigger": {"value": 1}}] * 3 + [e["edits"][0] for e in edits if e],
+                         own, 1500)
+
+    # 98,000 tokens of its own code and small tool results: without the minimum one clearing on each of 50 turns
+    assert session("claude-sonnet-5.6", 98000, minimum=False) > 50
+    assert session("claude-sonnet-5.6", 98000) == 1
+    # Haiku costs five times as much above the trigger: there each clearing pays
+    assert session("claude-haiku-5.5", 98000) > 50
+
+
+def test_server_that_does_not_know_the_minimum(base: str) -> None:
+    p = start_proxy(base)
+    p.context_edit = "tools"
+    STATE["script"], mark = ["no-minimum"], len(STATE["seen"])
+    for _ in range(2):
+        assert call(p, "POST", "/v1/messages", msg(messages=tool_history(13)))[0] == 200
+    edits = [(x[1].get("context_management") or {"edits": [None]})["edits"][0] for x in seen_since(mark)]
+    # refused, then as the client wrote it; from the next request on the edit goes without the minimum
+    assert [e and "clear_at_least" in e for e in edits] == [True, None, False]
+
+
+@pytest.mark.parametrize("misses", [0, 1])
+def test_two_answers_that_end_at_the_same_moment(misses: int) -> None:
+    """Another request forgets the model between the look and the count: that must not break off this answer."""
+
+    class ForgottenMeanwhile(dict[str, int]):
+        def __contains__(self, model: object) -> bool:
+            there = super().__contains__(model)
+            self.pop(str(model), None)
+            return there
+
+    handler: Any = object.__new__(cp.Handler)
+    handler.server = SimpleNamespace(steady_clearing=ForgottenMeanwhile({"m": misses}))
+    handler._asked_to_clear = 5
+    answer = {"context_management": {"applied_edits": [{"cleared_tool_uses": 5, "cleared_input_tokens": 9}]}}
+    log: dict[str, Any] = {"model": "m"}
+    handler._note_edits(answer, log)
+    assert log["cleared_input_tokens"] == 9

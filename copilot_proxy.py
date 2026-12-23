@@ -1467,16 +1467,30 @@ def claude_version(model: str) -> tuple[int, ...]:
 
 
 def adaptive_only(model: str) -> bool:
-    """Claude 4.7 and later think adaptively and refuse a fixed thinking budget (400)."""
+    """Claude 4.7 and later think adaptively; a fixed thinking budget is documented as refused (400)."""
     return claude_version(model) >= (4, 7)
+
+
+def thinking_off(model: str, body: dict[str, Any]) -> Optional[str]:
+    """The `thinking` type that switches thinking off on this model (Claude 4.7 or later), None when there is none.
+    Checked against the models, 2026-12: Sonnet 5.5 takes only between_tools; Haiku 5.5 takes disabled; the other
+    models from 5.5 on, and Fable, take neither. At effort xhigh or max, and when a message in the conversation
+    sets another effort, none does. (Claude Code repeats the same effort with every prompt.)"""
+    version = claude_version(model)
+    efforts = [_dict_get(holder, "output_config").get("effort") for holder in (body, *body["messages"])]
+    if "fable" in model or (version >= (5, 5) and "haiku" not in model and not model.startswith("claude-sonnet-5.5")):
+        return None
+    limited = version >= (5, 5) or (version >= (5,) and "opus" in model)
+    if limited and (efforts[0] in ("xhigh", "max") or any(e not in (None, efforts[0]) for e in efforts[1:])):
+        return None
+    return "between_tools" if version == (5, 5) and "sonnet" in model else "disabled"
 
 
 def fit_new_claude(body: dict[str, Any]) -> None:
     """Claude 4.7 and later answer 400 to the settings of older models, and by default the proxy maps every older
     model to such a one. Per Anthropic's thinking configuration reference and error list (2026-12): no fixed
-    thinking budget, so it becomes adaptive thinking; no temperature, top_p or top_k; and thinking cannot be
-    disabled on Fable, nor on Opus and Sonnet from 5.5 on. There the field has to be left out, which means adaptive
-    thinking; only Sonnet 5.5 has a replacement, between_tools, up to effort high."""
+    thinking budget, so it becomes adaptive thinking; no temperature, top_p or top_k; and thinking off only in the
+    form the model has. Where it has none the field is left out, which means adaptive thinking."""
     model = body.get("model", "")
     if not adaptive_only(model):
         return
@@ -1486,12 +1500,12 @@ def fit_new_claude(body: dict[str, Any]) -> None:
     if kind == "enabled":
         kept = {k: v for k, v in body["thinking"].items() if k != "budget_tokens"}
         body["thinking"] = {**kept, "type": "adaptive"}
-    elif kind == "disabled" and ("fable" in model or (claude_version(model) >= (5, 5) and "haiku" not in model)):
-        efforts = [_dict_get(holder, "output_config").get("effort") for holder in (body, *body["messages"])]
-        if model.startswith("claude-sonnet-5.5") and efforts[0] not in ("xhigh", "max") and not any(efforts[1:]):
-            body["thinking"] = {"type": "between_tools"}
+    elif kind in ("disabled", "between_tools"):
+        off = thinking_off(model, body)
+        if off:
+            body["thinking"] = {"type": off}
         else:
-            LOG.info("%s cannot run with thinking disabled; sent without the field (adaptive thinking)", model)
+            LOG.info("%s cannot run with thinking off at this effort; sent without the field (adaptive)", model)
             del body["thinking"]
 
 
@@ -1543,10 +1557,16 @@ def fit_to_model(body: dict[str, Any], supports: dict[str, Any]) -> bool:
     return removed
 
 
-def context_management_for(body: dict[str, Any], mode: str) -> Optional[dict[str, Any]]:
+def count_tool_uses(body: dict[str, Any]) -> int:
+    return sum(1 for m in _dicts(body.get("messages")) for b in _dicts(m.get("content")) if b.get("type") == "tool_use")
+
+
+def context_management_for(body: dict[str, Any], mode: str, steady: bool = False,
+                           minimum: bool = True) -> Optional[dict[str, Any]]:
     """The `context_management` block to send on a native request, or None to leave the body as it is.
     Edits the client already asked for are kept unchanged; the proxy only adds an edit type the client did not
-    send (clear_thinking first, as the API requires)."""
+    send (clear_thinking first, as the API requires). `steady`: the server itself keeps the cleared part
+    unchanged between two clearings; see Handler._note_edits. `minimum`: the server knows clear_at_least."""
     own = body.get("context_management")
     if mode == "off" or (own is not None and not (isinstance(own, dict) and isinstance(own.get("edits"), list))):
         return None
@@ -1558,19 +1578,25 @@ def context_management_for(body: dict[str, Any], mode: str) -> Optional[dict[str
             and "clear_thinking_20251015" not in types:
         edits.insert(0, {"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 1}})
         added = True
-    n_tool_uses = sum(1 for m in _dicts(body.get("messages")) for b in _dicts(m.get("content"))
-                      if b.get("type") == "tool_use")
-    # Copilot evaluates the trigger on the full history every request, so a fixed `keep` clears one more tool
-    # result on every tool turn and the whole cached prefix is rewritten each time (measured). Clearing in steps
-    # of CLEAR_STEP tool uses keeps the cleared set, and so the cached prefix, unchanged between steps.
+    n_tool_uses = count_tool_uses(body)
+    # Copilot evaluated the trigger on the full history every request (measured 2026-11), so a fixed `keep` cleared
+    # one more tool result on every tool turn and the whole cached prefix was rewritten each time. Clearing in
+    # steps of CLEAR_STEP tool uses keeps the cleared set, and so the cached prefix, unchanged between steps.
     n_clear = (max(0, n_tool_uses - CLEAR_KEEP) // CLEAR_STEP) * CLEAR_STEP
-    if n_clear == 0 and n_tool_uses > CLEAR_KEEP:
-        # fewer tool uses than one step: a few huge results can still pass the trigger, so clear per turn
-        n_clear = n_tool_uses - CLEAR_KEEP
+    if steady or n_clear == 0:
+        # steady: a changing `keep` would move the cleared part on every turn. Fewer tool uses than one step: a
+        # few huge results can still pass the trigger, so clear per turn
+        n_clear = max(0, n_tool_uses - CLEAR_KEEP)
     if mode in ("tools", "both") and n_clear and "clear_tool_uses_20250919" not in types:
-        edits.append({"type": "clear_tool_uses_20250919",
-                      "trigger": {"type": "input_tokens", "value": CLEAR_TRIGGER},
-                      "keep": {"type": "tool_uses", "value": n_tool_uses - n_clear}})
+        edit = {"type": "clear_tool_uses_20250919",
+                "trigger": {"type": "input_tokens", "value": CLEAR_TRIGGER},
+                "keep": {"type": "tool_uses", "value": n_tool_uses - n_clear}}
+        if minimum and "haiku" not in str(body.get("model")):
+            # What the model wrote itself is never cleared. When that alone is near the trigger, the server would clear
+            # one more small result on every turn, and write the whole prompt to the cache again. (On Haiku 5.5 every
+            # clearing is worth it: above 100,000 tokens Copilot charges five times the price.)
+            edit["clear_at_least"] = {"type": "input_tokens", "value": CLEAR_TRIGGER // 2}
+        edits.append(edit)
         added = True
     return {**(own or {}), "edits": edits} if added else None
 
@@ -1578,18 +1604,25 @@ def context_management_for(body: dict[str, Any], mode: str) -> Optional[dict[str
 def context_edit_refused(status: int, raw: bytes) -> bool:
     low = raw[:2000].lower()
     return status == 400 and any(s in low for s in (b"context_management", b"context management",
-                                                    b"context-management", b"clear_tool_uses", b"clear_thinking"))
+                                                    b"context-management", b"clear_tool_uses", b"clear_thinking",
+                                                    b"clear_at_least"))
 
 
-def cleared_input_tokens(ev: Any) -> Optional[int]:
-    """Sum of `cleared_input_tokens` in a response or stream event's context_management.applied_edits."""
+def tool_uses_to_clear(body: dict[str, Any], cm: Any) -> int:
+    """How many of the tool uses in `body` lie before the last `keep` ones of the tool-clearing edit in `cm`."""
+    keep = next((_dict_get(e, "keep").get("value") for e in _dicts(cm.get("edits") if isinstance(cm, dict) else None)
+                 if e.get("type") == "clear_tool_uses_20250919"), None)
+    return count_tool_uses(body) - keep if isinstance(keep, int) else 0
+
+
+def cleared_input_tokens(ev: Any, field: str = "cleared_input_tokens") -> Optional[int]:
+    """Sum of `field` in a response or stream event's context_management.applied_edits."""
     if not isinstance(ev, dict):
         return None
     for holder in (ev, ev.get("delta"), ev.get("message")):
         edits = _dict_get(holder, "context_management").get("applied_edits")
         if isinstance(edits, list):
-            return sum(e["cleared_input_tokens"] for e in _dicts(edits)
-                       if isinstance(e.get("cleared_input_tokens"), int))
+            return sum(e[field] for e in _dicts(edits) if isinstance(e.get(field), int))
     return None
 
 
@@ -1739,6 +1772,8 @@ class _ProxyConfig:
         self.auth_token: Optional[str] = None   # required client key (Authorization: Bearer / x-api-key)
         self.context_edit = "off"               # off | tools | thinking | both
         self.no_context_edit: set[str] = set()  # models that refused context_management
+        self.no_clear_minimum: set[str] = set()  # models that refused clear_at_least in it
+        self.steady_clearing: dict[str, int] = {}  # models whose server holds the cleared part: see _note_edits
         self.is_unix = False
 
     def handle_error(self, request: Any, client_address: Any) -> None:
@@ -2311,8 +2346,11 @@ class Handler(BaseHTTPRequestHandler):
         own_cm = body.get("context_management")
         if own_cm is not None:
             LOG.debug("client context_management: %s", json.dumps(own_cm)[:500])
-        cm = None if model in srv.no_context_edit else context_management_for(body, srv.context_edit)
+        cm = None if model in srv.no_context_edit else context_management_for(
+            body, srv.context_edit, model in srv.steady_clearing, model not in srv.no_clear_minimum)
+        self._asked_to_clear = 0
         if cm:
+            self._asked_to_clear = tool_uses_to_clear(body, cm) - tool_uses_to_clear(body, own_cm)
             body["context_management"] = cm
             betas = [b for b in headers.get("anthropic-beta", "").split(",") if b]
             if CONTEXT_MANAGEMENT_BETA not in betas:
@@ -2331,9 +2369,12 @@ class Handler(BaseHTTPRequestHandler):
     def _drop_context_edit(self, body: dict[str, Any], own_cm: Any, refusal: bytes) -> None:
         """Take the proxy's context editing out of `body` again, leaving what the client sent (`own_cm`)."""
         model = body["model"]
+        self._asked_to_clear = 0
         LOG.warning("Copilot rejected the added context_management for %s (%s); resending without it",
                     model, refusal[:200])
-        if any(s in refusal.lower() for s in (b"does not support", b"not supported", b"unsupported")):
+        if b"clear_at_least" in refusal:
+            self.server.no_clear_minimum.add(model)
+        elif any(s in refusal.lower() for s in (b"does not support", b"not supported", b"unsupported")):
             self.server.no_context_edit.add(model)
         if own_cm is None:
             del body["context_management"]
@@ -2352,20 +2393,41 @@ class Handler(BaseHTTPRequestHandler):
                 LOG.warning("Native route not available (%d); falling back to the translated route", up.status)
                 return False
         answer = _json_object(raw)
-        if cleared_input_tokens(answer):
-            log["cleared_input_tokens"] = cleared_input_tokens(answer)
+        self._note_edits(answer, log)
         self._record(log, started, up.status, _dict_get(answer, "usage"))
         self._send_raw(up.status, raw, up.header("Content-Type", JSON_TYPE),
                        self._passthrough_headers(up) if up.status != 200 else None)
         return True
+
+    def _note_edits(self, ev: dict[str, Any], log: dict[str, Any]) -> None:
+        """Keep the cleared tokens for the usage log, and notice how the server clears. Anthropic's API replays the
+        conversation (measured 2026-12): the cleared part is set where the trigger was passed and stays until it is
+        passed again. It then reports fewer cleared tool uses than "all but `keep`" of the whole history, and only
+        a fixed `keep` leaves its cached prefix alone. All but `keep` twice in a row: the server clears anew on
+        every turn (it does not hold, or the rest alone is over the trigger), and the steps are better again."""
+        if cleared_input_tokens(ev):
+            log["cleared_input_tokens"] = cleared_input_tokens(ev)
+        cleared = cleared_input_tokens(ev, "cleared_tool_uses")
+        steady, model = self.server.steady_clearing, log["model"]
+        if cleared is None or not self._asked_to_clear:
+            return
+        if cleared and cleared < self._asked_to_clear and model not in steady:
+            LOG.info("Context editing: the server keeps the cleared part between clearings for %s; using a fixed "
+                     "keep of %d", model, CLEAR_KEEP)
+            steady[model] = 0
+        elif model in steady:
+            again = steady.get(model, 0) + 1 if cleared >= self._asked_to_clear else 0
+            if again < 2:
+                steady[model] = again
+            else:  # another request may have done it already
+                steady.pop(model, None)
 
     def _native_stream(self, up: UpstreamResponse, log: dict[str, Any], started: float) -> None:
         """Forward Copilot's Anthropic SSE stream unchanged and record the token counts seen in it."""
         usage: dict[str, int] = {}
 
         def scan(ev: dict[str, Any]) -> None:
-            if cleared_input_tokens(ev):
-                log["cleared_input_tokens"] = cleared_input_tokens(ev)
+            self._note_edits(ev, log)
             holder = _dict_get(ev, "message") if ev.get("type") == "message_start" else ev
             usage.update({k: v for k, v in _dict_get(holder, "usage").items() if isinstance(v, int) and v})
 
