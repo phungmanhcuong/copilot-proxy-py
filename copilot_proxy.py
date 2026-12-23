@@ -2104,12 +2104,25 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def _guard(self, summary: str) -> None:
+        asked = time.monotonic()
         ok, wait = self.server.guard.check(summary)
         if not ok and wait is None:
             raise Reject(403, "Request rejected by manual approval.")
         if not ok:
             raise Reject(429, f"Local rate limit. Retry after {wait:.1f}s.",
                          {"Retry-After": str(max(1, math.ceil(wait)))})
+        if time.monotonic() - asked > 0.05 and self._client_left():  # it had to wait, with -w or --manual
+            raise ClientGone("the client left while its request was waiting; not sent to Copilot")
+
+    def _client_left(self) -> bool:
+        """Whether the client has closed its connection, or its sending side, which looks the same from here."""
+        try:
+            return bool(select.select([self.connection], [], [], 0)[0]) \
+                and not self.connection.recv(1, socket.MSG_PEEK)
+        except ConnectionError:
+            return True
+        except (OSError, ValueError):  # cannot tell
+            return False
 
     # -- Copilot -----------------------------------------------------------
 

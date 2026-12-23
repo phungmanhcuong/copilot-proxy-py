@@ -194,3 +194,17 @@ def test_unix_socket_in_use_or_not_a_socket_is_left_alone(base: str, short_tmp: 
     with pytest.raises(SystemExit, match="exists and is not a socket; refusing to replace it"):
         unix_server(path, base)
     assert path.read_text() == "a file of the user"
+
+
+def test_request_whose_client_left_the_queue_is_not_sent(base: str) -> None:
+    p = start_proxy(base)
+    p.guard = cp.RequestGuard(0.4, wait_on_limit=True, manual_approval=False)
+    mark = len(STATE["seen"])
+    assert call(p, "POST", "/v1/messages", msg())[0] == 200
+    body = json.dumps(msg()).encode()
+    head = b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body)
+    with socket.create_connection(p.server_address, timeout=10) as s:  # has to wait, and leaves
+        s.sendall(head + body)
+        time.sleep(0.1)
+    assert call(p, "POST", "/v1/messages", msg())[0] == 200  # waits its turn behind that one
+    assert len(seen_since(mark)) == 2, "Copilot got a prompt nobody waits for any more"

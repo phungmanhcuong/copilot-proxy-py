@@ -35,7 +35,7 @@ Global options go **before** the command. `python3 copilot_proxy.py COMMAND -h` 
 | `-m`, `--model` | - | Force the model for normal requests. By default it must be in one of the three 5.5 families |
 | `-s`, `--small-model` | - | Force the model for haiku-class requests. By default it must be in one of the three 5.5 families |
 | `-r`, `--rate-limit SECONDS` | - | At least this many seconds between requests; a request that comes sooner gets 429. `count_tokens` calls are not slowed down |
-| `-w`, `--wait` | - | With `-r`: wait instead of answering 429 |
+| `-w`, `--wait` | - | With `-r`: wait instead of answering 429. A request whose client closes its connection, or its sending side, while it waits is not sent to Copilot (the same with `--manual`) |
 | `--manual` | - | Ask y/N in the terminal before each request is forwarded (one prompt at a time). `count_tokens` is then answered with the local estimate, so no prompt reaches Copilot unasked |
 | `-c`, `--claude-code` | - | Print the Claude Code environment and a `.claude/settings.json` block |
 | `--any-model` | - | Serve the full Copilot catalog instead of only the three Claude 5.5 models. Env `COPILOT_PROXY_ANY_MODEL=1` |
