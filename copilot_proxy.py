@@ -1324,7 +1324,7 @@ def estimate_tokens(payload: dict[str, Any]) -> int:
             for i in o:
                 walk(i)
         elif isinstance(o, dict):
-            if o.get("type") == "image":
+            if o.get("type") in ("image", "base64"):  # base64: the data of a PDF, which is not text either
                 images += 1
                 return
             for k, v in o.items():
