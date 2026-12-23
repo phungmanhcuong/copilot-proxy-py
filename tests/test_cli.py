@@ -520,3 +520,11 @@ def test_sandbox_self_starts_the_proxy_again_under_sandbox_exec(
     modes = [stat.S_IMODE((tmp_path / name).stat().st_mode) for name in ("login", "run")]
     assert (modes, (tmp_path / "log").is_dir()) == ([0o700, 0o700], True)
     assert "sandbox profile: (version 1)" in log.getvalue()
+
+
+def test_home_directory_sign_in_the_login_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the login is saved where the printed sandbox settings protect it, not in a directory called "~"
+    monkeypatch.setenv("HOME", "/home/me")
+    args = parse("--token-file=~/x/token", "--copilot-config-dir=~/cfg", "start")
+    assert (args.token_file, args.copilot_config_dir) == ("/home/me/x/token", "/home/me/cfg")
+    assert set(cp.secret_paths(args)) >= {args.token_file, args.copilot_config_dir}

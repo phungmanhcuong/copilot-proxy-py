@@ -2714,9 +2714,10 @@ def cmd_start(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="copilot_proxy.py",
                                 description="Standard-library proxy: Claude Code CLI -> GitHub Copilot.")
-    p.add_argument("--token-file", default=str(default_token_path()),
+    # expanduser: the shell leaves the ~ in --token-file=~/x as it is
+    p.add_argument("--token-file", default=str(default_token_path()), type=os.path.expanduser,
                    help="GitHub OAuth token file (default: ~/.local/share/copilot-api/github_token)")
-    p.add_argument("--copilot-config-dir", default=str(default_copilot_config_dir()),
+    p.add_argument("--copilot-config-dir", default=str(default_copilot_config_dir()), type=os.path.expanduser,
                    help="Copilot editor login directory to reuse (default: ~/.config/github-copilot)")
     p.add_argument("--no-copilot-config", action="store_true", help="Do not reuse the Copilot editor login")
     p.add_argument("--use-env-token", action="store_true", help="Allow GH_TOKEN/GITHUB_TOKEN as the GitHub token")
