@@ -224,3 +224,11 @@ def test_log_lines_are_made_printable() -> None:
     assert log_filter.filter(record) is True  # arguments that do not fit the message: the message alone is kept
     assert (record.msg, record.args) == ("%d models\\x1b[2J", ())
     assert cp.printable("a\rb\u202ec\nd") == "a\\x0db\\u202ec\\x0ad"
+
+
+def test_a_redirect_does_not_take_the_login_along() -> None:
+    other = serve(Recorder(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"token\":\"x\"}"))
+    location = f"Location: http://localhost:{other.port}/".encode()
+    github = serve(Recorder(b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n" + location + b"\r\n\r\n"))
+    status, _ = cp.http_json_request("GET", f"http://127.0.0.1:{github.port}/", {"Authorization": "token gho_x"})
+    assert (status, other.received) == (302, [])

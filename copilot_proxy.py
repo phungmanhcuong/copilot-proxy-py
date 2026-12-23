@@ -225,6 +225,13 @@ def _dicts(items: Any) -> list[dict[str, Any]]:
     return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would send the login along to wherever a redirect points; GitHub's API routes used here have none."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
 def http_json_request(
     method: str,
     url: str,
@@ -239,8 +246,9 @@ def http_json_request(
     req_headers = {"Accept": "application/json", **({"Content-Type": "application/json"} if data else {}),
                    **(headers or {})}
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=_SSL))
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_SSL) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         status, raw = exc.code, exc.read()
