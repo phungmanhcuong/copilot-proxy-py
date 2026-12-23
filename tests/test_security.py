@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import time
+import tracemalloc
 from argparse import Namespace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -356,6 +357,24 @@ def test_request_framing_that_servers_can_read_in_two_ways(proxy: Any) -> None:
         answer = raw_exchange(proxy, request + next_request, quiet=0.5)
         got[name] = [int(part.split()[0]) for part in answer.split(b"HTTP/1.1 ")[1:]]
     assert got == {"unknown coding": [400], "chunked twice": [400], "endless length": [413]}
+
+
+def test_post_to_health_needs_the_key(proxy: Any) -> None:
+    # GET /health is open to all; a POST to it must not read a body for a client without the key
+    proxy.auth_token = "K"
+    assert raw_call(proxy, b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}") == 401
+
+
+def test_body_in_tiny_chunks_takes_little_memory(proxy: Any) -> None:
+    pieces = 200_000
+    chunked = b"Transfer-Encoding: chunked\r\n\r\n" + b"2\r\n[]\r\n" * pieces + b"0\r\n\r\n"
+    tracemalloc.start()
+    try:
+        assert raw_call(proxy, HEAD + chunked) == 400  # not a JSON object
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 5_000_000, f"{peak} bytes of memory for a body of {2 * pieces}"
 
 
 def test_body_is_never_read_as_the_next_request(proxy: Any) -> None:

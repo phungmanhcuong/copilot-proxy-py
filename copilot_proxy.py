@@ -1870,8 +1870,8 @@ class Handler(BaseHTTPRequestHandler):
             reason = f"Origin '{origin}' not allowed (use --cors-origin)"
         elif from_other_site and not origin and "*" not in srv.cors_origins:
             reason = "Browser request from another site not allowed (use --cors-origin)"
-        elif srv.auth_token and self._path() not in ("/", "/health") and self.command != "OPTIONS" \
-                and not self._key_ok():
+        elif srv.auth_token and (self.command, self._path()) not in (("GET", "/"), ("GET", "/health")) \
+                and self.command != "OPTIONS" and not self._key_ok():
             status, reason = 401, "Missing or wrong proxy key (Authorization: Bearer <key> or x-api-key)"
         if reason:
             raise Reject(status, reason, close=True)
@@ -2011,20 +2011,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_chunked(self) -> bytes:
         """A body sent with Transfer-Encoding: chunked, then its trailers."""
-        parts, total = [], 0
+        body = bytearray()  # not a list of chunks: tiny ones would take 70 times their size in memory
         while True:
             size = chunk_size(self.rfile.readline(1024))
             if size == 0:
                 break
-            total += size
-            if total > MAX_BODY:
+            if len(body) + size > MAX_BODY:
                 raise bad_body(413, f"Request body over {MAX_BODY} bytes")
             data = self.rfile.read(size)
             if len(data) != size or self.rfile.readline(8) != b"\r\n":
                 raise bad_body(400, "Truncated chunked body")
-            parts.append(data)
+            body += data
         self._skip_trailers()
-        return b"".join(parts)
+        return bytes(body)
 
     def _skip_trailers(self) -> None:
         """Read past the trailer lines that may follow the last chunk."""
