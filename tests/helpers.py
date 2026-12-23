@@ -67,6 +67,7 @@ SCRIPTED_ERRORS: dict[str, tuple[int, Any, dict[str, str]]] = {
     "429": (429, SLOW_DOWN, {"Retry-After": "7", "x-request-id": "req-1"}),
     "429-now": (429, SLOW_DOWN, {"Retry-After": "0"}),
     "429-long": (429, SLOW_DOWN, {"Retry-After": "100"}),
+    "402": (402, {"error": {"message": "quota exceeded"}}, {"x-should-retry": "false"}),
     "401": (401, {"error": "token expired"}, {}),
     "404": (404, {"error": "unknown endpoint"}, {}),
     "400": (400, {"error": {"message": "prompt is too long"}}, {}),

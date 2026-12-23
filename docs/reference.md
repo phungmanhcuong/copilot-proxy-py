@@ -125,7 +125,7 @@ Anthropic format (`{"type": "error", "error": {...}}`), and the OpenAI format on
 - A request the proxy can't read gets a 400: invalid JSON, `messages` that isn't a list of objects, a `max_tokens`
   that isn't a positive integer, `Content-Length` together with `Transfer-Encoding`. A body over the size limit, or
   with too many JSON items, gets a 413. A body that stops arriving gets a 408.
-- A Copilot error is passed on with its status, body, `retry-after` and request id.
+- A Copilot error is passed on with its status, body, `retry-after`, `x-should-retry` and request id.
 - If the account doesn't serve one of the three 5.5 models, Copilot answers `model_not_supported`. The proxy passes
   that on with the Claude models the account does list and the way out (`--any-model`).
 - If GitHub or Copilot can't be reached, the answer is a 502. In the default mode `/v1/models` still lists the

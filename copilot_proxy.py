@@ -1602,8 +1602,9 @@ class UsageLog:
 # HTTP server
 # ---------------------------------------------------------------------------
 
-ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
-               404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 529: "overloaded_error"}
+ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 402: "billing_error",
+               403: "permission_error", 404: "not_found_error", 409: "conflict_error", 413: "request_too_large",
+               429: "rate_limit_error", 504: "timeout_error", 529: "overloaded_error"}
 
 
 def anthropic_error(status: int, message: str) -> dict[str, Any]:
@@ -2069,8 +2070,8 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _passthrough_headers(up: UpstreamResponse) -> dict[str, str]:
-        """Upstream headers worth keeping on errors: Claude Code backs off on retry-after."""
-        return {k: up.header(k) for k in ("retry-after", "x-request-id", "request-id")}
+        """Upstream headers worth keeping on errors: Claude Code reads the first two to decide on a retry."""
+        return {k: up.header(k) for k in ("retry-after", "x-should-retry", "x-request-id", "request-id")}
 
     def _record(self, log: dict[str, Any], started: float, status: int, usage: Any = None) -> None:
         self.server.usage.record(**log, status=status, usage=usage, ms=int((time.monotonic() - started) * 1000))
