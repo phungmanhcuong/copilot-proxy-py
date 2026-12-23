@@ -2441,24 +2441,28 @@ class Handler(BaseHTTPRequestHandler):
         check_messages_request(payload)
         model = self.server.catalog.resolve_model(str(payload.get("model") or ""))
         # --manual: nothing goes to Copilot unasked, and a question for every count would make the option unusable
-        if self.server.count_native(model) and not self.server.guard.manual_approval:
-            fields = ("system", "messages", "tools", "tool_choice", "thinking")
-            body: dict[str, Any] = {**{k: payload[k] for k in fields if k in payload}, "model": model}
-            # fitted like the request it stands for, or Copilot refuses it and the count is only an estimate
-            body["max_tokens"] = payload.get("max_tokens") or 32000  # read by fit_to_model; not a field of this route
-            removed = fit_to_model(body, self.server.catalog.supports(model))
-            del body["max_tokens"]
-            try:
-                up = self._copilot("/v1/messages/count_tokens", body, False, anthropic_flags(body)[1],
-                                   self._native_headers(without_per_turn=removed))
-                count = _json_object(up.body()).get("input_tokens")
-                if up.status == 200 and isinstance(count, int):
-                    self._send_json(200, {"input_tokens": count})
-                    return
-                LOG.warning("native count_tokens failed (%s); using the estimate", up.status)
-            except (OSError, http.client.HTTPException, UpstreamError) as exc:
-                LOG.warning("native count_tokens error: %s; using the estimate", exc)
-        self._send_json(200, {"input_tokens": estimate_tokens(payload)})
+        ask = self.server.count_native(model) and not self.server.guard.manual_approval
+        count = self._native_count(payload, model) if ask else None
+        self._send_json(200, {"input_tokens": estimate_tokens(payload) if count is None else count})
+
+    def _native_count(self, payload: dict[str, Any], model: str) -> Optional[int]:
+        """Copilot's own token count, None when it gives none."""
+        fields = ("system", "messages", "tools", "tool_choice", "thinking")
+        body: dict[str, Any] = {**{k: payload[k] for k in fields if k in payload}, "model": model}
+        # fitted like the request it stands for, or Copilot refuses it and the count is only an estimate
+        body["max_tokens"] = payload.get("max_tokens") or 32000  # read by fit_to_model; not a field of this route
+        removed = fit_to_model(body, self.server.catalog.supports(model))
+        del body["max_tokens"]
+        try:
+            up = self._copilot("/v1/messages/count_tokens", body, False, anthropic_flags(body)[1],
+                               self._native_headers(without_per_turn=removed))
+            count = _json_object(up.body()).get("input_tokens")
+            if up.status == 200 and isinstance(count, int):
+                return count
+            LOG.warning("native count_tokens failed (%s); using the estimate", up.status)
+        except (OSError, http.client.HTTPException, UpstreamError) as exc:
+            LOG.warning("native count_tokens error: %s; using the estimate", exc)
+        return None
 
     def _openai_route(self, upstream: str) -> None:
         """OpenAI-format pass-through (/chat/completions, /responses), streaming kept byte for byte."""

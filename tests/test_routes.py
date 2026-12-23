@@ -214,6 +214,18 @@ def test_count_tokens_falls_back_to_the_estimate(base: str) -> None:
     assert 100 < json.loads(refused[2])["input_tokens"] == json.loads(unreachable[2])["input_tokens"] < 120
 
 
+def test_token_count_is_answered_once_when_the_client_has_left(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[Any] = []
+
+    def gone(_self: Any, _status: int, body: Any, _extra: Any = None) -> None:
+        sent.append(body)
+        raise cp.ClientGone("client gone")
+
+    monkeypatch.setattr(cp.Handler, "_send_json", gone)
+    call(start_proxy(base), "POST", "/v1/messages/count_tokens", {"model": NATIVE, "messages": USER})
+    assert sent == [{"input_tokens": 42}]
+
+
 def test_a_bug_in_the_proxy_is_answered_with_500(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
     p = start_proxy(base)
 
