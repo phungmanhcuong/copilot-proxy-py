@@ -215,3 +215,11 @@ def test_cancelled_client_ends_a_long_tool_call_upstream(base: str, monkeypatch:
         seen = STATE["pieces"]
         time.sleep(0.2)
     assert seen < 250, "Copilot kept writing the whole answer for a client that was gone"
+
+
+def test_manual_approval_keeps_token_counts_local(base: str) -> None:
+    p = start_proxy(base)
+    p.guard = cp.RequestGuard(None, False, manual_approval=True)
+    start = len(STATE["seen"])
+    s, _, b = call(p, "POST", "/v1/messages/count_tokens", {"model": NATIVE, "messages": USER})
+    assert (s, json.loads(b)["input_tokens"] != 42, STATE["seen"][start:]) == (200, True, [])

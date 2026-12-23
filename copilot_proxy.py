@@ -2320,7 +2320,8 @@ class Handler(BaseHTTPRequestHandler):
         payload = self._read_json()
         check_messages_request(payload)
         model = self.server.catalog.resolve_model(str(payload.get("model") or ""))
-        if self.server.count_native(model):
+        # --manual: nothing goes to Copilot unasked, and a question for every count would make the option unusable
+        if self.server.count_native(model) and not self.server.guard.manual_approval:
             fields = ("system", "messages", "tools", "tool_choice", "thinking")
             body: dict[str, Any] = {**{k: payload[k] for k in fields if k in payload}, "model": model}
             # fitted like the request it stands for, or Copilot refuses it and the count is only an estimate

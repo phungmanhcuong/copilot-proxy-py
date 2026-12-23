@@ -34,9 +34,9 @@ Global options go **before** the command. `python3 copilot_proxy.py COMMAND -h` 
 | `-H`, `--host` | `127.0.0.1` | Listen address. Anything but a loopback address needs `--auth-token`. `-H ::1` listens on IPv6 |
 | `-m`, `--model` | - | Force the model for normal requests. By default it must be in one of the three 5.5 families |
 | `-s`, `--small-model` | - | Force the model for haiku-class requests. By default it must be in one of the three 5.5 families |
-| `-r`, `--rate-limit SECONDS` | - | At least this many seconds between requests; a request that comes sooner gets 429 |
+| `-r`, `--rate-limit SECONDS` | - | At least this many seconds between requests; a request that comes sooner gets 429. `count_tokens` calls are not slowed down |
 | `-w`, `--wait` | - | With `-r`: wait instead of answering 429 |
-| `--manual` | - | Ask y/N in the terminal before each request is forwarded (one prompt at a time) |
+| `--manual` | - | Ask y/N in the terminal before each request is forwarded (one prompt at a time). `count_tokens` is then answered with the local estimate, so no prompt reaches Copilot unasked |
 | `-c`, `--claude-code` | - | Print the Claude Code environment and a `.claude/settings.json` block |
 | `--any-model` | - | Serve the full Copilot catalog instead of only the three Claude 5.5 models. Env `COPILOT_PROXY_ANY_MODEL=1` |
 | `--cors-origin ORIGIN` | - | Allow browser requests from this `Origin` (repeatable; `'*'` = any website: don't) |
