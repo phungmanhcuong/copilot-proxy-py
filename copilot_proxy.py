@@ -935,6 +935,19 @@ class ModelCatalog:
 # ---------------------------------------------------------------------------
 
 
+def _document_text(block: dict[str, Any]) -> str:
+    """An Anthropic document block as text. The translated route has no form for a PDF or a remote file: a note takes
+    its place, so that the model can say what it did not get instead of answering as if nothing was attached."""
+    src = _dict_get(block, "source")
+    if src.get("type") == "text" and isinstance(src.get("data"), str):
+        return src["data"]
+    note = f"[Document {block.get('title') or ''} not included: the proxy cannot pass this file type to this model]"
+    if src.get("type") == "content":
+        parts = _dicts(src.get("content")) or [{"type": "text", "text": _blocks_text(src.get("content"))}]
+        return _blocks_text(parts + [{"type": "text", "text": note}] * any(b.get("type") != "text" for b in parts))
+    return note
+
+
 def _blocks_text(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -948,6 +961,8 @@ def _blocks_text(content: Any) -> str:
                     parts.append(b["text"])
                 elif b.get("type") == "tool_result":
                     parts.append(_blocks_text(b.get("content", "")))
+                elif b.get("type") == "document":
+                    parts.append(_document_text(b))
     return "\n".join(p for p in parts if p)
 
 
@@ -1008,6 +1023,8 @@ def _user_messages(content: Any) -> tuple[list[dict[str, Any]], bool]:
             parts += [img for img in map(_image_part, _dicts(b.get("content"))) if img]
         elif kind == "text":
             parts.append({"type": "text", "text": b.get("text", "")})
+        elif kind == "document":
+            parts.append({"type": "text", "text": _document_text(b)})
         elif kind == "image":
             img = _image_part(b)
             if img:

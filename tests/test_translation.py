@@ -301,3 +301,23 @@ def test_tool_call_cut_off_by_the_output_limit_is_not_reported_as_complete() -> 
     out += tr.feed({"choices": [{"delta": {}, "finish_reason": "length"}]}) + tr.finalize()
     streamed = [d["delta"]["stop_reason"] for e, d in events(out) if e == "message_delta"]
     assert (whole["stop_reason"], streamed) == ("max_tokens", ["max_tokens"])
+
+
+def test_documents_are_translated_or_named_as_missing() -> None:
+    pdf = {"type": "document", "title": "a.pdf",
+           "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}}
+    plain = {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "the notes"}}
+    blocks = {"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": "part"}]}}
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+    pictures = {"type": "document", "title": "b", "source": {"type": "content", "content": [image]}}
+    assert "Document b not included" in cp._document_text(pictures)
+    pictures["source"]["content"].insert(0, {"type": "text", "text": "page one"})
+    assert cp._document_text(pictures).startswith("page one\n[Document b not included")
+    result = {"type": "tool_result", "tool_use_id": "t1", "content": [pdf]}
+    turn = {"role": "user", "content": [result, {"type": "text", "text": "sum up"}, plain, blocks]}
+    out = cp.anthropic_to_openai_request({"messages": [turn]}, "m")[0]["messages"]
+    note = "[Document a.pdf not included: the proxy cannot pass this file type to this model]"
+    assert out == [
+        {"role": "tool", "tool_call_id": "t1", "content": note},
+        {"role": "user", "content": "sum up\nthe notes\npart"},
+    ]

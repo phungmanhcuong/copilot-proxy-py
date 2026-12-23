@@ -191,8 +191,9 @@ Don't set `DISABLE_PROMPT_CACHING`.
 ### What the translated route drops
 
 On the translated route (non-Claude models), Anthropic `thinking` blocks in the history are dropped, because the
-OpenAI format has no field for them. Anthropic server tools (for example `web_search`) are not forwarded. The native
-route keeps both.
+OpenAI format has no field for them. Anthropic server tools (for example `web_search`) are not forwarded. A text
+document is sent as text; for a PDF or a remote file the model gets a note that it is missing. The effort level and
+`output_config.format` are not passed on. The native route keeps all of these.
 
 ## Speed
 
