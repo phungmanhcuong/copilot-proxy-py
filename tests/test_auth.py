@@ -263,6 +263,43 @@ def test_slow_refresh_does_not_hold_up_requests_with_a_good_token(monkeypatch: p
     assert (got, len(exchanges)) == (["c2"] * 8, 1)
 
 
+def test_parallel_requests_share_one_failed_exchange(monkeypatch: pytest.MonkeyPatch) -> None:
+    tries: list[str] = []
+
+    def slow_failure(*_args: Any, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        tries.append("x")
+        time.sleep(0.3)
+        return 0, {"error": "TimeoutError: timed out"}
+
+    monkeypatch.setattr(cp, "http_json_request", slow_failure)
+    tm = cp.TokenManager("gho_x")
+    errors: list[str] = []
+
+    def request() -> None:
+        try:
+            tm.get_token()
+        except cp.UpstreamError as exc:
+            errors.append(str(exc))
+
+    threads = [threading.Thread(target=request) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert (len(tries), len(errors), "timed out" in errors[-1]) == (1, 8, True)
+    with pytest.raises(cp.UpstreamError):
+        tm.get_token()
+    assert len(tries) == 2  # a later request tries again
+
+
+def test_token_is_used_until_it_expires_when_github_is_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    github(monkeypatch, copilot_token("c1", lifetime=40), (503, {"error": "down"}))
+    tm = cp.TokenManager("gho_x")
+    assert [tm.get_token()[0] for _ in range(2)] == ["c1", "c1"]
+    with pytest.raises(cp.UpstreamError):  # Copilot refused it (401): it is no good any more
+        tm.get_token(force_refresh=True)
+
+
 def test_token_exchange_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     github(monkeypatch, (401, {"message": "Bad credentials"}))
     with pytest.raises(cp.UpstreamError, match=r"token exchange failed \(401\).*Bad credentials"):

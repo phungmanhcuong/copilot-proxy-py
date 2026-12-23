@@ -681,6 +681,7 @@ class TokenManager:
         self._lock = threading.Lock()
         self._token: Optional[str] = None
         self._expires_at = 0.0
+        self._failed_at, self._failure = 0.0, ""  # the last failed exchange (monotonic time, message)
         self._base_url = COPILOT_API_URLS.get(account_type, COPILOT_API_URLS["individual"])
         self._stop = threading.Event()
 
@@ -694,16 +695,26 @@ class TokenManager:
         known = self._token
         if not force_refresh and known and time.time() < self._expires_at - 60:
             return known, self._base_url
+        asked = time.monotonic()
         with self._lock:
             if self._token and self._token != known:  # another thread replaced it while this one waited
                 return self._token, self._base_url
-            return self._refresh_locked()
+            try:
+                if self._failed_at > asked:  # or failed to: ten requests must not wait for ten timeouts in a row
+                    raise UpstreamError(self._failure)
+                return self._refresh_locked()
+            except UpstreamError:
+                if known and not force_refresh and time.time() < self._expires_at:
+                    return known, self._base_url  # in its last minute, but still good
+                raise
 
     def _refresh_locked(self) -> tuple[str, str]:
         status, data = http_json_request(
             "GET", f"{GITHUB_API_BASE_URL}/copilot_internal/v2/token", github_headers(self.github_token))
         if status != 200 or not isinstance(data.get("token"), str):
-            raise UpstreamError(f"GitHub -> Copilot token exchange failed ({status}): {str(data)[:300]}")
+            self._failed_at = time.monotonic()
+            self._failure = f"GitHub -> Copilot token exchange failed ({status}): {str(data)[:300]}"
+            raise UpstreamError(self._failure)
         exp = data.get("expires_at")
         if isinstance(exp, (int, float)) and exp > time.time():
             self._expires_at = float(exp)
