@@ -654,9 +654,13 @@ class TokenManager:
         return self._base_url
 
     def get_token(self, force_refresh: bool = False) -> tuple[str, str]:
-        """(Copilot token, API base URL). Raises UpstreamError when the token exchange fails."""
+        """(Copilot token, API base URL). Raises UpstreamError when the token exchange fails. The lock is only for
+        an exchange: while a slow one runs in the background, requests go on with the token that is still good."""
+        known = self._token
+        if not force_refresh and known and time.time() < self._expires_at - 60:
+            return known, self._base_url
         with self._lock:
-            if not force_refresh and self._token and time.time() < self._expires_at - 60:
+            if self._token and self._token != known:  # another thread replaced it while this one waited
                 return self._token, self._base_url
             return self._refresh_locked()
 
@@ -665,7 +669,6 @@ class TokenManager:
             "GET", f"{GITHUB_API_BASE_URL}/copilot_internal/v2/token", github_headers(self.github_token))
         if status != 200 or not isinstance(data.get("token"), str):
             raise UpstreamError(f"GitHub -> Copilot token exchange failed ({status}): {str(data)[:300]}")
-        self._token = data["token"]
         exp = data.get("expires_at")
         if isinstance(exp, (int, float)) and exp > time.time():
             self._expires_at = float(exp)
@@ -676,6 +679,7 @@ class TokenManager:
             self._base_url = trusted_api_url(api) or self._base_url
         elif api:  # the Copilot token and every prompt go to this address: never to an unexpected one
             LOG.warning("Ignoring the API address in GitHub's answer (%s): not https on a GitHub Copilot host", api)
+        self._token = data["token"]  # last: get_token reads these without the lock
         LOG.info("Copilot token refreshed (base=%s, expires_in=%ds)",
                  self._base_url, int(self._expires_at - time.time()))
         if self.show_token:
@@ -687,8 +691,7 @@ class TokenManager:
 
         def loop() -> None:
             while not self._stop.is_set():
-                with self._lock:
-                    wait = max(30.0, self._expires_at - time.time() - 90.0)
+                wait = max(30.0, self._expires_at - time.time() - 90.0)
                 if self._stop.wait(timeout=wait):
                     break
                 try:

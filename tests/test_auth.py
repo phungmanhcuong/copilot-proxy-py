@@ -234,6 +234,35 @@ def test_parallel_requests_share_one_token_exchange(monkeypatch: pytest.MonkeyPa
     assert (got, len(exchanges)) == (["c1"] * 8, 1)
 
 
+def test_slow_refresh_does_not_hold_up_requests_with_a_good_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    github(monkeypatch, copilot_token("c1", lifetime=1000))
+    tm = cp.TokenManager("gho_x")
+    tm.get_token()
+    asked, answer = threading.Event(), threading.Event()
+    exchanges: list[str] = []
+
+    def hanging_exchange(*_args: Any, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+        exchanges.append("x")
+        asked.set()
+        assert answer.wait(5)
+        return copilot_token("c2")
+
+    monkeypatch.setattr(cp, "http_json_request", hanging_exchange)
+    got: list[str] = []
+    refused = [threading.Thread(target=lambda: got.append(tm.get_token(force_refresh=True)[0])) for _ in range(8)]
+    for t in refused:
+        t.start()
+    assert asked.wait(5)
+    started = time.monotonic()
+    release = threading.Timer(1, answer.set)
+    release.start()
+    assert (tm.get_token()[0], time.monotonic() - started < 0.5) == ("c1", True)
+    for t in refused:
+        t.join()
+    # eight requests refused with 401 at the same time: one exchange, not eight
+    assert (got, len(exchanges)) == (["c2"] * 8, 1)
+
+
 def test_token_exchange_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     github(monkeypatch, (401, {"message": "Bad credentials"}))
     with pytest.raises(cp.UpstreamError, match=r"token exchange failed \(401\).*Bad credentials"):
