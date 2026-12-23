@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
 import copilot_proxy as cp
 from tests import helpers
-from tests.helpers import STATE, call, msg, seen_since, start_proxy, tool_history
+from tests.helpers import NATIVE, NATIVE_ANSWER, STATE, call, msg, seen_since, start_proxy, tool_history
 
 
 def keep(n: int, mode: str = "tools", **extra: Any) -> Any:
@@ -124,3 +125,57 @@ def test_cleared_tokens_of_a_whole_answer_are_recorded(base: str, monkeypatch: p
     p = start_proxy(base)
     assert call(p, "POST", "/v1/messages", msg())[0] == 200
     assert p.usage.snapshot()["cleared_input_tokens"] == 700
+
+
+@pytest.mark.usefixtures("default_steps")
+@pytest.mark.parametrize("stream", [True, False])
+def test_fixed_keep_once_the_server_holds_the_cleared_part(
+    base: str, stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Anthropic's API sets the cleared part where the trigger was passed (here after 21 tool uses) and leaves it. A
+    `keep` that grows with every turn then moves it every time, and the whole prompt is written to the cache again."""
+    kept: list[int] = []
+
+    def messages(self: Any, body: dict[str, Any], _step: str) -> None:
+        kept.append(body["context_management"]["edits"][0]["keep"]["value"])
+        edit = {"type": "clear_tool_uses_20250919", "cleared_input_tokens": 9, "cleared_tool_uses": 21 - kept[-1]}
+        done = {"context_management": {"applied_edits": [edit]}, "usage": {"output_tokens": 3}}
+        if body.get("stream"):
+            self._sse(["event: message_delta\ndata: " + json.dumps({"type": "message_delta", **done}) + "\n\n"])
+        else:
+            self._json(200, {**NATIVE_ANSWER, **done})
+
+    monkeypatch.setattr(helpers.Upstream, "_messages", messages)
+    STATE["models"] = [*helpers.MODELS, {**helpers.MODELS[0], "id": "claude-opus-5.5"}]
+    p = start_proxy(base)
+    p.context_edit = "tools"
+    for n in (21, 22, 23, 24, 25, 33):
+        assert call(p, "POST", "/v1/messages", msg(messages=tool_history(n), stream=stream))[0] == 200
+    # 21: all but the 11 kept were cleared, as asked. 22: 9 were cleared, not 10, so the server holds its point
+    assert kept == [11, 12, 3, 3, 3, 3]
+    # another model may be served by another server: it starts with the steps
+    call(p, "POST", "/v1/messages", msg("claude-opus-5.5", messages=tool_history(25), stream=stream))
+    assert kept[6:] == [5]
+
+
+@pytest.mark.usefixtures("default_steps")
+def test_steps_again_when_the_server_clears_anew_on_every_turn(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    kept: list[int] = []
+
+    def messages(self: Any, body: dict[str, Any], _step: str) -> None:
+        kept.append(body["context_management"]["edits"][0]["keep"]["value"])
+        uses = len(body["messages"]) // 2
+        cleared = uses - kept[-1] if uses >= 24 else 0
+        edit = {"type": "clear_tool_uses_20250919", "cleared_input_tokens": 9, "cleared_tool_uses": cleared}
+        self._json(200, {**NATIVE_ANSWER, "context_management": {"applied_edits": [edit]}})
+
+    monkeypatch.setattr(helpers.Upstream, "_messages", messages)
+    p = start_proxy(base)
+    p.context_edit = "tools"
+    p.steady_clearing[NATIVE] = 0
+    # a session that ends on a clearing, then a new one, not yet over the trigger, up to its first: that is normal
+    for n in (24, 14, 24, 14):
+        call(p, "POST", "/v1/messages", msg(messages=tool_history(n)))
+    for n in range(24, 29):
+        call(p, "POST", "/v1/messages", msg(messages=tool_history(n)))
+    assert kept == [3, 3, 3, 3] + [3, 3, 6, 7, 8]
