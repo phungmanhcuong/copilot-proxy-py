@@ -1593,8 +1593,8 @@ class UsageLog:
         with self._lock:
             t = self.totals
             t["requests"] += 1
-            if int(row.get("status") or 0) >= 400:
-                t["errors"] += 1
+            status = int(row.get("status") or 0)
+            t["errors"] += int(status >= 400 and status != 499)  # a cancelled answer is not an error
             if isinstance(row.get("cleared_input_tokens"), int):
                 t["cleared_input_tokens"] += max(0, row["cleared_input_tokens"])
             buckets = [t] + [t[key].setdefault(name, {"requests": 0, **{f: 0 for f in self.FIELDS}})
@@ -1646,6 +1646,10 @@ class Reject(Exception):
     def __init__(self, status: int, message: str, headers: Optional[dict[str, str]] = None, close: bool = False):
         super().__init__(message)
         self.status, self.message, self.headers, self.close = status, message, headers, close
+
+
+class ClientGone(ConnectionError):
+    """The client closed its connection, or stopped reading, before it had the whole answer."""
 
 
 def bad_body(status: int, message: str) -> Reject:
@@ -1968,10 +1972,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chunk(self, data: bytes) -> None:
         if data:
-            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self._send_stream(b"%x\r\n%s\r\n" % (len(data), data))
+
+    def end_headers(self) -> None:
+        try:
+            super().end_headers()
+        except OSError as exc:
+            raise ClientGone(f"client gone: {exc}") from exc
+
+    def _send_stream(self, data: bytes) -> None:
+        try:
+            self.wfile.write(data)
+        except OSError as exc:
+            raise ClientGone(f"client gone: {exc}") from exc
 
     def _end_chunks(self) -> None:
-        self.wfile.write(b"0\r\n\r\n")
+        self._send_stream(b"0\r\n\r\n")
         self._answered = True
 
     def _fail(self, status: int, message: str, headers: Optional[dict[str, str]] = None) -> None:
@@ -2144,6 +2160,20 @@ class Handler(BaseHTTPRequestHandler):
     def _record(self, log: dict[str, Any], started: float, status: int, usage: Any = None) -> None:
         self.server.usage.record(**log, status=status, usage=usage, ms=int((time.monotonic() - started) * 1000))
 
+    def _record_stream(self, send: Callable[[], None], log: dict[str, Any], started: float,
+                       usage: dict[str, int]) -> None:
+        """Run `send`, which streams the answer and fills `usage`, and record the request also when it breaks off:
+        Copilot has counted its tokens. Status 499: the client left; 502: Copilot failed."""
+        status = 502
+        try:
+            send()
+            status = 200
+        except ClientGone:
+            status = 499
+            raise
+        finally:
+            self._record(log, started, status, dict(usage))
+
     # -- routes ------------------------------------------------------------
 
     def _preflight(self) -> None:
@@ -2287,8 +2317,7 @@ class Handler(BaseHTTPRequestHandler):
             holder = _dict_get(ev, "message") if ev.get("type") == "message_start" else ev
             usage.update({k: v for k, v in _dict_get(holder, "usage").items() if isinstance(v, int) and v})
 
-        self._relay(up, scan, (b'"usage"', b'"context_management"'))
-        self._record(log, started, 200, usage)
+        self._record_stream(lambda: self._relay(up, scan, (b'"usage"', b'"context_management"')), log, started, usage)
 
     def _messages_translated(self, payload: dict[str, Any], requested: str, model: str, stream: bool) -> None:
         """Send the request as /chat/completions and translate the answer back, streamed or whole."""
@@ -2307,7 +2336,8 @@ class Handler(BaseHTTPRequestHandler):
             self._record(log, started, up.status)
             raise self._translated_reject(up, model)
         if stream:
-            self._translated_stream(up, requested or model, log, started)
+            tr = StreamTranslator(requested or model)
+            self._record_stream(lambda: self._translated_stream(up, tr), log, started, tr.usage)
         else:
             self._translated_whole(up, requested or model, log, started)
 
@@ -2334,9 +2364,8 @@ class Handler(BaseHTTPRequestHandler):
         self._record(log, started, 200, out["usage"])
         self._send_json(200, out)
 
-    def _translated_stream(self, up: UpstreamResponse, model: str, log: dict[str, Any], started: float) -> None:
-        """Translate a /chat/completions stream to Anthropic SSE events. `model`: the name the client used."""
-        tr = StreamTranslator(model)
+    def _translated_stream(self, up: UpstreamResponse, tr: StreamTranslator) -> None:
+        """Translate a /chat/completions stream to Anthropic SSE events."""
         self._begin_sse()
         done = False
         for line in up.lines():  # read to the end even after [DONE], so the connection can be used again
@@ -2354,7 +2383,6 @@ class Handler(BaseHTTPRequestHandler):
             raise UpstreamError("Copilot closed the stream before the answer was complete")
         self._chunk(b"".join(tr.finalize()))
         self._end_chunks()
-        self._record(log, started, 200, dict(tr.usage))
 
     def _count_tokens(self) -> None:
         payload = self._read_json()
@@ -2412,8 +2440,7 @@ class Handler(BaseHTTPRequestHandler):
                 usage.clear()
                 usage.update(openai_usage(u))
 
-        self._relay(up, scan)
-        self._record(log, started, 200, usage)
+        self._record_stream(lambda: self._relay(up, scan), log, started, usage)
 
     def _embeddings(self) -> None:
         self._anthropic = False

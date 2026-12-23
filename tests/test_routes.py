@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import socket
 import time
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -160,6 +163,44 @@ def test_stats(base: str) -> None:
     ) == (200, 4, 1, 7 + 10 + 11, 90, 3 + 5 + 2, 500, ["native", "responses", "translate"], 11), (
         "P8 stats: tokens read from every route's answer"
     )
+
+
+def test_stats_count_streams_that_break_off(base: str, tmp_path: Path) -> None:
+    log = tmp_path / "usage.jsonl"
+    p = start_proxy(base, usage=cp.UsageLog(str(log)))
+    STATE["script"] = ["dies-in-an-event", "stream-cut", "long-tool-call"]
+    call(p, "POST", "/v1/messages", msg(stream=True))
+    call(p, "POST", "/v1/messages", msg(CHAT, stream=True))
+    body = json.dumps({"model": CHAT, "messages": USER, "stream": True}).encode()
+    with socket.create_connection(p.server_address, timeout=10) as s:  # this client leaves
+        head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n"
+        s.sendall(head % len(body) + body)
+        assert s.recv(65536).startswith(b"HTTP/1.1 200")
+    end = time.monotonic() + 5
+    while p.usage.snapshot()["requests"] < 3 and time.monotonic() < end:
+        time.sleep(0.02)
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [(r["route"], r["status"], r["usage"]["input_tokens"]) for r in rows] == [
+        ("native", 502, 7),
+        ("translate", 502, 0),
+        ("chat/completions", 499, 0),
+    ]
+    assert (p.usage.snapshot()["requests"], p.usage.snapshot()["errors"]) == (3, 2)
+
+
+def test_client_that_left_before_the_answer_began_is_recorded_as_gone(
+    base: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def gone(*_args: Any) -> None:
+        raise ConnectionResetError(104, "Connection reset by peer")
+
+    end = BaseHTTPRequestHandler.end_headers
+    p = start_proxy(base, usage=cp.UsageLog(None))
+    rows: list[dict[str, Any]] = []
+    monkeypatch.setattr(p.usage, "record", lambda **row: rows.append(row))
+    monkeypatch.setattr(BaseHTTPRequestHandler, "end_headers", lambda self: gone() if self.server is p else end(self))
+    call(p, "POST", "/v1/messages", msg(stream=True))
+    assert [row["status"] for row in rows] == [499]
 
 
 def test_count_tokens_falls_back_to_the_estimate(base: str) -> None:

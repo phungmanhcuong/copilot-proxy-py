@@ -241,5 +241,5 @@ final test. If a future Copilot release rejects these values, set the overrides 
 |---|---|---|
 | `~/.local/share/copilot-api/github_token` (`--token-file`) | The device login, written atomically | 0600; a missing directory is created as 0700 |
 | `~/.config/github-copilot/apps.json` (`--copilot-config-dir`) | Your editor's Copilot plug-in; the proxy only reads it | As the plug-in made it |
-| `--usage-log FILE` | The proxy, one JSON line per request: time, route, model, stream, initiator, status, token counts, ms | 0600 when it creates the file |
+| `--usage-log FILE` | The proxy, one JSON line per request Copilot answered: time, route, model, stream, initiator, status (499: the client left in the middle, 502: the answer broke off), token counts, ms | 0600 when it creates the file |
 | `--unix-socket PATH` | The proxy; removed when it stops. An existing file that is not a socket is never replaced | 0600; a missing directory is created as 0700 |
