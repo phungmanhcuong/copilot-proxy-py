@@ -2416,9 +2416,11 @@ class Handler(BaseHTTPRequestHandler):
                      "keep of %d", model, CLEAR_KEEP)
             steady[model] = 0
         elif model in steady:
-            steady[model] = steady[model] + 1 if cleared >= self._asked_to_clear else 0
-            if steady[model] == 2:
-                del steady[model]
+            again = steady.get(model, 0) + 1 if cleared >= self._asked_to_clear else 0
+            if again < 2:
+                steady[model] = again
+            else:  # another request may have done it already
+                steady.pop(model, None)
 
     def _native_stream(self, up: UpstreamResponse, log: dict[str, Any], started: float) -> None:
         """Forward Copilot's Anthropic SSE stream unchanged and record the token counts seen in it."""

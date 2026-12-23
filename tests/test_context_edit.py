@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -218,3 +219,22 @@ def test_server_that_does_not_know_the_minimum(base: str) -> None:
     edits = [(x[1].get("context_management") or {"edits": [None]})["edits"][0] for x in seen_since(mark)]
     # refused, then as the client wrote it; from the next request on the edit goes without the minimum
     assert [e and "clear_at_least" in e for e in edits] == [True, None, False]
+
+
+@pytest.mark.parametrize("misses", [0, 1])
+def test_two_answers_that_end_at_the_same_moment(misses: int) -> None:
+    """Another request forgets the model between the look and the count: that must not break off this answer."""
+
+    class ForgottenMeanwhile(dict[str, int]):
+        def __contains__(self, model: object) -> bool:
+            there = super().__contains__(model)
+            self.pop(str(model), None)
+            return there
+
+    handler: Any = object.__new__(cp.Handler)
+    handler.server = SimpleNamespace(steady_clearing=ForgottenMeanwhile({"m": misses}))
+    handler._asked_to_clear = 5
+    answer = {"context_management": {"applied_edits": [{"cleared_tool_uses": 5, "cleared_input_tokens": 9}]}}
+    log: dict[str, Any] = {"model": "m"}
+    handler._note_edits(answer, log)
+    assert log["cleared_input_tokens"] == 9
