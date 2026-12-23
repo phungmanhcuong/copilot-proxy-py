@@ -12,7 +12,7 @@ Python port of the design of github.com/ericc-ch/copilot-api, with these additio
   * every failure gets an answer: an HTTP error before the stream starts, an Anthropic `event: error` after;
   * on the translated route tool calls are buffered per index and emitted as complete blocks, so argument
     deltas can never land on a closed block;
-  * only the three Claude 5.5 models by default, every request mapped by family and printed as the
+  * only Claude Sonnet 5.6, Opus 5.6 and Haiku 5.5 by default, every request mapped by family and printed as the
     Claude Code variables (ANTHROPIC_DEFAULT_*_MODEL); with --any-model the live /models catalog, where an
     unknown model re-fetches the catalog and falls back to a real chat model;
   * an existing Copilot editor login (~/.config/github-copilot/apps.json) is reused;
@@ -85,13 +85,13 @@ GITHUB_API_VERSION = os.environ.get("COPILOT_PROXY_GITHUB_API_VERSION", "2025-04
 COPILOT_API_VERSION = os.environ.get("COPILOT_PROXY_COPILOT_API_VERSION", "2026-08-01")  # api.*.githubcopilot.com
 COPILOT_INTENT = "conversation-panel"
 
-# The Claude models this proxy offers and uses (Claude 5.5 family). By default every request is mapped to one of
+# The Claude models this proxy offers and uses: the newest of each family. By default every request is mapped to one of
 # these three by family (opus / sonnet / haiku; anything else -> sonnet) and /v1/models lists only them.
 # --any-model (COPILOT_PROXY_ANY_MODEL=1) restores the full Copilot catalog, where these are the preferred defaults
 # and the newest listed version of the family is the fallback. Override with COPILOT_PROXY_DEFAULT_{SONNET,OPUS,HAIKU}.
 PREFERRED_MODELS = {
-    "sonnet": os.environ.get("COPILOT_PROXY_DEFAULT_SONNET", "claude-sonnet-5.5"),
-    "opus": os.environ.get("COPILOT_PROXY_DEFAULT_OPUS", "claude-opus-5.5"),
+    "sonnet": os.environ.get("COPILOT_PROXY_DEFAULT_SONNET", "claude-sonnet-5.6"),
+    "opus": os.environ.get("COPILOT_PROXY_DEFAULT_OPUS", "claude-opus-5.6"),
     "haiku": os.environ.get("COPILOT_PROXY_DEFAULT_HAIKU", "claude-haiku-5.5"),
 }
 
@@ -134,8 +134,10 @@ JSON_TYPE = "application/json; charset=utf-8"
 # Server-side context editing on the native Claude route, with the values the official Copilot client sends
 # (microsoft/vscode extensions/copilot platform/networking/common/anthropic.ts buildContextManagement): once a
 # request is over CLEAR_TRIGGER input tokens, Copilot replaces all but the last CLEAR_KEEP tool results with a
-# placeholder. Only added when the client sent no `context_management` of its own.
-CONTEXT_EDIT_MODES = ("off", "tools", "thinking", "both")
+# placeholder. Only added when the client sent no `context_management` of its own. "auto": on Haiku only. Each
+# clearing writes the rest of the prompt to the cache again: in long Claude Code sessions on Sonnet 5.6 that cost a
+# little more than it saved (2026-12), while Haiku 5.5 costs five times the price above 100,000 tokens.
+CONTEXT_EDIT_MODES = ("auto", "off", "tools", "thinking", "both")
 ROUTE_MODES = ("auto", "native", "translate")
 COUNT_MODES = ("auto", "native", "estimate")
 CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27"
@@ -916,7 +918,7 @@ class ModelCatalog:
         return self._chat_ids
 
     def newest(self, family: str) -> Optional[str]:
-        """Default model for a family: the preferred Claude 5.5 id when this account's catalog serves it,
+        """Default model for a family: the preferred id when this account's catalog serves it,
         otherwise the newest version Copilot lists (e.g. legacy annual plans, which get no new models)."""
         if self.only:
             return self.only.get(family)
@@ -1561,6 +1563,11 @@ def count_tool_uses(body: dict[str, Any]) -> int:
     return sum(1 for m in _dicts(body.get("messages")) for b in _dicts(m.get("content")) if b.get("type") == "tool_use")
 
 
+def edit_mode(mode: str, model: str) -> str:
+    """The context editing for this model: what "auto" stands for, else the mode itself."""
+    return ("tools" if "haiku" in model else "off") if mode == "auto" else mode
+
+
 def context_management_for(body: dict[str, Any], mode: str, steady: bool = False,
                            minimum: bool = True) -> Optional[dict[str, Any]]:
     """The `context_management` block to send on a native request, or None to leave the body as it is.
@@ -1770,7 +1777,7 @@ class _ProxyConfig:
         self.allowed_hosts = {"127.0.0.1", "localhost", "[::1]"}
         self.check_host = True
         self.auth_token: Optional[str] = None   # required client key (Authorization: Bearer / x-api-key)
-        self.context_edit = "off"               # off | tools | thinking | both
+        self.context_edit = "off"               # one of CONTEXT_EDIT_MODES
         self.no_context_edit: set[str] = set()  # models that refused context_management
         self.no_clear_minimum: set[str] = set()  # models that refused clear_at_least in it
         self.steady_clearing: dict[str, int] = {}  # models whose server holds the cleared part: see _note_edits
@@ -2346,8 +2353,9 @@ class Handler(BaseHTTPRequestHandler):
         own_cm = body.get("context_management")
         if own_cm is not None:
             LOG.debug("client context_management: %s", json.dumps(own_cm)[:500])
+        mode = edit_mode(srv.context_edit, model)
         cm = None if model in srv.no_context_edit else context_management_for(
-            body, srv.context_edit, model in srv.steady_clearing, model not in srv.no_clear_minimum)
+            body, mode, model in srv.steady_clearing, model not in srv.no_clear_minimum)
         self._asked_to_clear = 0
         if cm:
             self._asked_to_clear = tool_uses_to_clear(body, cm) - tool_uses_to_clear(body, own_cm)
@@ -2355,7 +2363,7 @@ class Handler(BaseHTTPRequestHandler):
             betas = [b for b in headers.get("anthropic-beta", "").split(",") if b]
             if CONTEXT_MANAGEMENT_BETA not in betas:
                 headers["anthropic-beta"] = ",".join(betas + [CONTEXT_MANAGEMENT_BETA])
-            log["context_edit"] = srv.context_edit
+            log["context_edit"] = mode
         up = self._copilot("/v1/messages", body, agent, vision, headers)
         if cm and up.status == 400 and context_edit_refused(up.status, up.body()):
             # send the client's own request once more, as it would have gone without the proxy's edit; stop
@@ -2796,9 +2804,9 @@ def route_summary(args: argparse.Namespace, native: list[str]) -> str:
     """The banner line on how requests are routed. `native`: the models with Copilot's own /v1/messages."""
     return (f"Messages route: {args.mode} (native /v1/messages models: {', '.join(native) or 'none'}); "
             f"count_tokens: {args.count_tokens}; context editing: {args.context_edit}"
-            + (f" (above {CLEAR_TRIGGER} input tokens, clear old tool results in steps of {CLEAR_STEP}, "
+            + (f" ({'on Haiku only: ' if args.context_edit == 'auto' else ''}above {CLEAR_TRIGGER} input tokens, clear old tool results in steps of {CLEAR_STEP}, "
                f"keep at least {CLEAR_KEEP})"
-               if args.context_edit in ("tools", "both") else "")
+               if args.context_edit in ("auto", "tools", "both") else "")
             + (f"; usage log: {args.usage_log}" if args.usage_log else ""))
 
 
@@ -2969,8 +2977,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--manual", action="store_true", help="Ask y/N before forwarding each request")
     s.add_argument("-c", "--claude-code", action="store_true", help="Print the Claude Code environment")
     s.add_argument("--any-model", action="store_true", default=os.environ.get("COPILOT_PROXY_ANY_MODEL") == "1",
-                   help="serve the full Copilot catalog; default: only the three Claude 5.5 models "
-                        "(claude-sonnet-5.5, claude-opus-5.5, claude-haiku-5.5), every request mapped by family")
+                   help="serve the full Copilot catalog; default: only claude-sonnet-5.6, "
+                        "claude-opus-5.6 and claude-haiku-5.5, every request mapped by family")
     s.add_argument("--cors-origin", action="append",
                    help="allow browser requests from this Origin (repeatable; '*' = any). Default: none")
     s.add_argument("--allow-host", action="append",
@@ -2987,9 +2995,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--usage-log", default=os.environ.get("COPILOT_PROXY_USAGE_LOG"),
                    help="append one JSON line per request (tokens, cache hits, route, ms) to this file")
     s.add_argument("--context-edit", choices=CONTEXT_EDIT_MODES,
-                   default=os.environ.get("COPILOT_PROXY_CONTEXT_EDIT", "tools"),
+                   default=os.environ.get("COPILOT_PROXY_CONTEXT_EDIT", "auto"),
                    help="server-side context editing on the native Claude route, as the official Copilot client "
-                        "does: tools = clear old tool results once a request passes COPILOT_PROXY_CLEAR_TRIGGER "
+                        "does: auto = tools on Haiku, off on the other models; tools = clear old tool results once a request passes COPILOT_PROXY_CLEAR_TRIGGER "
                         "(100000) input tokens, in steps of COPILOT_PROXY_CLEAR_STEP (10) tool uses so the prompt "
                         "cache survives between steps, keeping at least COPILOT_PROXY_CLEAR_KEEP (3); thinking = "
                         "drop old thinking blocks (needs thinking on); both; off")

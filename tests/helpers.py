@@ -17,7 +17,7 @@ from typing import Any, Iterable, Iterator, Optional
 
 import copilot_proxy as cp
 
-NATIVE, CHAT = "claude-sonnet-5.5", "gpt-test"
+NATIVE, CHAT = "claude-sonnet-5.6", "gpt-test"
 USER = [{"role": "user", "content": "Say ok"}]
 DEAD = "http://127.0.0.1:1"  # nothing listens here: connection refused at once
 LOCK = threading.Lock()

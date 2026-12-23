@@ -32,20 +32,20 @@ Global options go **before** the command. `python3 copilot_proxy.py COMMAND -h` 
 | `--show-token` | - | Log tokens and enable `GET /token` (which also needs a client key or the Unix socket) |
 | `-p`, `--port` | `4141` | TCP port |
 | `-H`, `--host` | `127.0.0.1` | Listen address. Anything but a loopback address needs `--auth-token`. `-H ::1` listens on IPv6 |
-| `-m`, `--model` | - | Force the model for normal requests. By default it must be in one of the three 5.5 families |
-| `-s`, `--small-model` | - | Force the model for haiku-class requests. By default it must be in one of the three 5.5 families |
+| `-m`, `--model` | - | Force the model for normal requests. By default it must be in one of the three families |
+| `-s`, `--small-model` | - | Force the model for haiku-class requests. By default it must be in one of the three families |
 | `-r`, `--rate-limit SECONDS` | - | At least this many seconds between requests; a request that comes sooner gets 429. `count_tokens` calls are not slowed down |
 | `-w`, `--wait` | - | With `-r`: wait instead of answering 429. A request whose client closes its connection, or its sending side, while it waits is not sent to Copilot (the same with `--manual`) |
 | `--manual` | - | Ask y/N in the terminal before each request is forwarded (one prompt at a time). `count_tokens` is then answered with the local estimate, so no prompt reaches Copilot unasked |
 | `-c`, `--claude-code` | - | Print the Claude Code environment and a `.claude/settings.json` block |
-| `--any-model` | - | Serve the full Copilot catalog instead of only the three Claude 5.5 models. Env `COPILOT_PROXY_ANY_MODEL=1` |
+| `--any-model` | - | Serve the full Copilot catalog instead of only the three default models. Env `COPILOT_PROXY_ANY_MODEL=1` |
 | `--cors-origin ORIGIN` | - | Allow browser requests from this `Origin` (repeatable; `'*'` = any website: don't) |
 | `--allow-host NAME` | - | Accept this extra `Host` header value (repeatable) |
 | `--subagent-model` | - | `CLAUDE_CODE_SUBAGENT_MODEL` in the `-c` output (default there: the haiku model) |
 | `--mode` | `auto` | `auto`: Copilot's own `/v1/messages` for models that list it, else translate to `/chat/completions`; `native`; `translate`. Env `COPILOT_PROXY_MODE` |
 | `--count-tokens` | `auto` | `auto`: exact count from Copilot when the model has `/v1/messages`, else a local estimate; `native`; `estimate`. Env `COPILOT_PROXY_COUNT_TOKENS` |
 | `--usage-log FILE` | - | Append one JSON line per request (new file: mode 0600). Env `COPILOT_PROXY_USAGE_LOG` |
-| `--context-edit` | `tools` | Server-side context editing on the native route: `tools`, `thinking`, `both`, `off`. Env `COPILOT_PROXY_CONTEXT_EDIT`. See [below](#saving-tokens-and-premium-requests) |
+| `--context-edit` | `auto` | Server-side context editing on the native route: `auto` (on Haiku only), `tools`, `thinking`, `both`, `off`. Env `COPILOT_PROXY_CONTEXT_EDIT`. See [below](#saving-tokens-and-premium-requests) |
 | `--unix-socket PATH` | - | Listen on a Unix socket (mode 0600) instead of TCP; a missing directory is created as 0700. Env `COPILOT_PROXY_UNIX_SOCKET` |
 | `--auth-token KEY\|auto` | - | Require a client key (`Authorization: Bearer` or `x-api-key`) on every route except `/health`; `auto` generates one. Prefer env `COPILOT_PROXY_AUTH_TOKEN`: command lines are visible in `ps` |
 | `--sandbox` | - | With `-c`: also print the Claude Code sandbox and permission settings |
@@ -74,12 +74,12 @@ An option given on the command line wins over its variable.
 | `COPILOT_PROXY_ANY_MODEL` | - | `1` = `--any-model` |
 | `COPILOT_PROXY_MODE` | `auto` | Default of `--mode` |
 | `COPILOT_PROXY_COUNT_TOKENS` | `auto` | Default of `--count-tokens` |
-| `COPILOT_PROXY_CONTEXT_EDIT` | `tools` | Default of `--context-edit` |
+| `COPILOT_PROXY_CONTEXT_EDIT` | `auto` | Default of `--context-edit` |
 | `COPILOT_PROXY_USAGE_LOG` | - | Default of `--usage-log` |
 | `COPILOT_PROXY_UNIX_SOCKET` | - | Default of `--unix-socket` |
 | `COPILOT_PROXY_AUTH_TOKEN` | - | Default of `--auth-token` |
-| `COPILOT_PROXY_DEFAULT_SONNET` | `claude-sonnet-5.5` | The sonnet-family model |
-| `COPILOT_PROXY_DEFAULT_OPUS` | `claude-opus-5.5` | The opus-family model |
+| `COPILOT_PROXY_DEFAULT_SONNET` | `claude-sonnet-5.6` | The sonnet-family model |
+| `COPILOT_PROXY_DEFAULT_OPUS` | `claude-opus-5.6` | The opus-family model |
 | `COPILOT_PROXY_DEFAULT_HAIKU` | `claude-haiku-5.5` | The haiku-family model |
 | `COPILOT_PROXY_CLEAR_TRIGGER` | `100000` | Context editing: input tokens above which Copilot clears old tool results (1000 to 10000000) |
 | `COPILOT_PROXY_CLEAR_STEP` | `10` | Context editing: tool uses cleared per step (1 to 1000) |
@@ -111,7 +111,7 @@ The POST routes and `/v1/models` also answer without the `/v1` prefix.
 | `POST /v1/chat/completions` | Passed through to Copilot |
 | `POST /v1/responses` | Passed through to Copilot, for `/responses`-only models such as `gpt-5.3-codex` |
 | `POST /v1/embeddings` | Passed through to Copilot |
-| `GET /v1/models` | The model list (by default only the three Claude 5.5 models) |
+| `GET /v1/models` | The model list (by default only the three default models) |
 | `GET /usage` | Your Copilot plan and quota, from GitHub |
 | `GET /stats` | Token totals, by route and model, and the cache-hit ratio since start |
 | `GET /health`, `GET /` | `"status": "ok"`; needs no client key; shows the API address only when no key is set |
@@ -126,7 +126,7 @@ Anthropic format (`{"type": "error", "error": {...}}`), and the OpenAI format on
   that isn't a positive integer, `Content-Length` together with `Transfer-Encoding`. A body over the size limit, or
   with too many JSON items, gets a 413. A body that stops arriving gets a 408.
 - A Copilot error is passed on with its status, body, `retry-after`, `x-should-retry` and request id.
-- If the account doesn't serve one of the three 5.5 models, Copilot answers `model_not_supported`. The proxy passes
+- If the account doesn't serve one of the three default models, Copilot answers `model_not_supported`. The proxy passes
   that on with the Claude models the account does list and the way out (`--any-model`).
 - If GitHub or Copilot can't be reached, the answer is a 502. In the default mode `/v1/models` still lists the
   three models; with `--any-model` it answers 502 until the model list can be loaded.
@@ -159,7 +159,7 @@ Copilot bills in one of two ways:
 - **Legacy annual plans** pay **premium requests**: one per prompt *you* send, multiplied by the model's rate
   (Haiku 4.5 = 0.33, Sonnet 4.6 = 9, Opus 4.8 = 27). Tool-call follow-ups are free.
 - **Usage-based plans** (since June 2026) pay **per token**, and a cached input token costs a
-  twentieth (Sonnet and Opus 5.5) or a tenth (Haiku 5.5 and the 4.x models) of an uncached one
+  twentieth (Sonnet and Opus 5.5 and 5.6) or a tenth (Haiku 5.5 and the 4.x models) of an uncached one
   ([GitHub's prices](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing), December 2026).
 
 The proxy cuts both:
@@ -167,7 +167,7 @@ The proxy cuts both:
 | What | Switch | Measured (Claude Code 2.1.330, same 2–3 tool-turn task) |
 |---|---|---|
 | **Native `/v1/messages` pass-through** for models that list it (Claude). It forwards the request as is, so Claude Code's `cache_control` breakpoints, thinking blocks and signatures survive. Everything else is translated to `/chat/completions`. If Copilot rejects a native request, the proxy falls back to translation. | `--mode auto` (default), `native`, `translate`; env `COPILOT_PROXY_MODE` | Warm runs: **18–26** uncached input tokens native against **18,022–18,238** translated; cache hit 99.0–99.1% against 73.6–80.1%; at Copilot's Haiku token prices the warm run costs about 64% less. The first run of a session pays a one-time cache write. All answers correct (8 runs). |
-| **Server-side context editing** (`clear_tool_uses_20250919`, as the official Copilot client sends it): once a request is over 100,000 input tokens, Copilot replaces old tool results with a placeholder. The proxy adds it next to Claude Code's own `context_management` and the needed beta. It clears in **steps of 10 tool uses** (keeping at least the last 3), so the cleared part, and the prompt cache, stay unchanged between steps. When an answer shows that the server itself holds the cleared part until the trigger is passed again, as Anthropic's API does since December 2026 at the latest, the proxy keeps a fixed 3 instead for that model, until the server clears anew on every turn. Except on Haiku, a clearing has to remove at least half of the trigger (`clear_at_least`), because each one makes the server write the rest of the prompt to the cache again; until then a prompt can grow past the trigger. On Haiku 5.5 every clearing pays, because Copilot charges five times the price above 100,000 tokens. `thinking` adds `clear_thinking_20251015` (keep the last thinking turn) when thinking is on. If Copilot rejects the addition, the request is re-sent as the client sent it. | `--context-edit` (default `tools`); env `COPILOT_PROXY_CLEAR_TRIGGER` (100000), `COPILOT_PROXY_CLEAR_STEP` (10), `COPILOT_PROXY_CLEAR_KEEP` (3) | One request with 4 tool results: 20,032 → 5,656 input tokens, answer correct. Growing tool loop (trigger lowered to 5,000): stepped clearing sent 11.6k–15.2k cached tokens per turn instead of 28.6k–32.2k and wrote only the new 1,774 tokens per turn; a full cache rewrite happens only every 10 tool uses. A fixed `keep: 3` (the official client's setting) rewrote the whole cache on every turn (Copilot, November 2026). On a server that holds the cleared part it is the other way round: in a session of 37 requests on Haiku 5.5 the steps wrote about 1,020,000 cache tokens; the proxy wrote about 250,000 in the first session, while it found out, and about 180,000 after that. Long sessions also reach Claude Code's auto-compaction (a new, billed prompt) later. |
+| **Server-side context editing** (`clear_tool_uses_20250919`, as the official Copilot client sends it): once a request is over 100,000 input tokens, Copilot replaces old tool results with a placeholder. By default only on Haiku: on Sonnet 5.6 four long Claude Code tasks cost $6.92 with it and $5.98 without (December 2026, real models behind a fake Copilot), because each clearing writes the rest of the prompt to the cache again; `--context-edit tools` switches it on for all models. The proxy adds it next to Claude Code's own `context_management` and the needed beta. It clears in **steps of 10 tool uses** (keeping at least the last 3), so the cleared part, and the prompt cache, stay unchanged between steps. When an answer shows that the server itself holds the cleared part until the trigger is passed again, as Anthropic's API does since December 2026 at the latest, the proxy keeps a fixed 3 instead for that model, until the server clears anew on every turn. Except on Haiku, a clearing has to remove at least half of the trigger (`clear_at_least`), because each one makes the server write the rest of the prompt to the cache again; until then a prompt can grow past the trigger. On Haiku 5.5 every clearing pays, because Copilot charges five times the price above 100,000 tokens. `thinking` adds `clear_thinking_20251015` (keep the last thinking turn) when thinking is on. If Copilot rejects the addition, the request is re-sent as the client sent it. | `--context-edit` (default `auto`); env `COPILOT_PROXY_CLEAR_TRIGGER` (100000), `COPILOT_PROXY_CLEAR_STEP` (10), `COPILOT_PROXY_CLEAR_KEEP` (3) | One request with 4 tool results: 20,032 → 5,656 input tokens, answer correct. Growing tool loop (trigger lowered to 5,000): stepped clearing sent 11.6k–15.2k cached tokens per turn instead of 28.6k–32.2k and wrote only the new 1,774 tokens per turn; a full cache rewrite happens only every 10 tool uses. A fixed `keep: 3` (the official client's setting) rewrote the whole cache on every turn (Copilot, November 2026). On a server that holds the cleared part it is the other way round: in a session of 37 requests on Haiku 5.5 the steps wrote about 1,020,000 cache tokens; the proxy wrote about 250,000 in the first session, while it found out, and about 180,000 after that. Long sessions also reach Claude Code's auto-compaction (a new, billed prompt) later. |
 | **Exact `count_tokens`** from Copilot's native endpoint, so Claude Code compacts at the right time | `--count-tokens auto` (default), `native`, `estimate` | native count = real input tokens on 5 of 5 requests; the old local estimate was off by 25.5% on average (−52% with tool definitions) |
 | **Agent follow-ups marked as agent:** turns that only carry tool results are sent with `X-Initiator: agent` and are not billed as new prompts | always on | 4 Haiku task runs (12 model calls) cost 1 premium request (4 × 0.33) |
 | **Subagents on the cheap model:** `start -c` prints `CLAUDE_CODE_SUBAGENT_MODEL` = the Haiku model, because every subagent starts with a fresh, billed prompt. A model named in the agent's definition, or by Claude when it starts the agent, wins over it; `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` changes that | `--subagent-model` | 0.33 instead of 9 premium requests per subagent on legacy plans |
@@ -181,7 +181,7 @@ Claude Code settings that also cut tokens (all exist in Claude Code 2.1.330):
 - `MAX_MCP_OUTPUT_TOKENS` caps large MCP tool outputs.
 - `ENABLE_TOOL_SEARCH` loads MCP tool definitions only when they are needed.
 - `CLAUDE_CODE_EFFORT_LEVEL` limits thinking. `MAX_THINKING_TOKENS` does so only on models without adaptive
-  thinking, so not on the 5.5 models.
+  thinking, so not on the 5.5 and 5.6 models.
 - `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` makes compaction start earlier.
 
 Don't set `DISABLE_PROMPT_CACHING`.

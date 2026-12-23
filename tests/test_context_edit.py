@@ -147,7 +147,7 @@ def test_fixed_keep_once_the_server_holds_the_cleared_part(
             self._json(200, {**NATIVE_ANSWER, **done})
 
     monkeypatch.setattr(helpers.Upstream, "_messages", messages)
-    STATE["models"] = [*helpers.MODELS, {**helpers.MODELS[0], "id": "claude-opus-5.5"}]
+    STATE["models"] = [*helpers.MODELS, {**helpers.MODELS[0], "id": "claude-opus-5.6"}]
     p = start_proxy(base)
     p.context_edit = "tools"
     for n in (21, 22, 23, 24, 25, 33):
@@ -155,7 +155,7 @@ def test_fixed_keep_once_the_server_holds_the_cleared_part(
     # 21: all but the 11 kept were cleared, as asked. 22: 9 were cleared, not 10, so the server holds its point
     assert kept == [11, 12, 3, 3, 3, 3]
     # another model may be served by another server: it starts with the steps
-    call(p, "POST", "/v1/messages", msg("claude-opus-5.5", messages=tool_history(25), stream=stream))
+    call(p, "POST", "/v1/messages", msg("claude-opus-5.6", messages=tool_history(25), stream=stream))
     assert kept[6:] == [5]
 
 
@@ -238,3 +238,29 @@ def test_two_answers_that_end_at_the_same_moment(misses: int) -> None:
     log: dict[str, Any] = {"model": "m"}
     handler._note_edits(answer, log)
     assert log["cleared_input_tokens"] == 9
+
+
+@pytest.mark.parametrize(
+    ("mode", "model", "edits"),
+    [
+        ("auto", "claude-haiku-5.5", 1),
+        ("auto", "claude-haiku-4.5", 1),
+        ("auto", "claude-sonnet-5.6", 0),
+        ("auto", "claude-opus-5.6", 0),
+        ("tools", "claude-sonnet-5.6", 1),
+        ("off", "claude-haiku-5.5", 0),
+    ],
+)
+def test_by_default_only_haiku_is_edited(base: str, mode: str, model: str, edits: int) -> None:
+    """On Sonnet and Opus a clearing costs more than it saves: it writes the prompt to the cache again."""
+    STATE["models"] = [{**helpers.MODELS[0], "id": model}]
+    p = start_proxy(base)
+    p.context_edit = mode
+    assert call(p, "POST", "/v1/messages", msg(model, messages=tool_history(25)))[0] == 200
+    sent = STATE["seen"][-1][1].get("context_management", {"edits": []})
+    assert len(sent["edits"]) == edits
+
+
+def test_the_default_is_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("COPILOT_PROXY_CONTEXT_EDIT", raising=False)
+    assert cp.build_parser().parse_args(["start"]).context_edit == "auto"

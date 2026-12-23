@@ -235,18 +235,18 @@ def test_start_tcp_with_generated_key(
     handlers = run_start(monkeypatch, args, probe)
     out = capsys.readouterr().out
     assert seen["status"] == (401, 200, 200, 403, 200)
-    assert seen["settings"] == ({"https://app.example"}, "tools", "auto")
+    assert seen["settings"] == ({"https://app.example"}, "auto", "auto")
     assert len(seen["key"]) >= 32
     assert "Copilot proxy listening on http://127.0.0.1:0\n" in out  # no "(inside macOS sandbox-exec)"
     assert "COPILOT_PROXY_SANDBOXED" not in os.environ
     assert "Client key: required" in out
-    assert "Chat models (2): claude-sonnet-5.5, gpt-test" in out
-    assert "native /v1/messages models: claude-sonnet-5.5" in out
+    assert "Chat models (2): claude-sonnet-5.6, gpt-test" in out
+    assert "native /v1/messages models: claude-sonnet-5.6" in out
     assert f"usage log: {usage_log}" in out
     for setting in (
         "ANTHROPIC_BASE_URL=http://127.0.0.1:0",
         f"ANTHROPIC_AUTH_TOKEN={seen['key']}",
-        "ANTHROPIC_MODEL=claude-sonnet-5.5",
+        "ANTHROPIC_MODEL=claude-sonnet-5.6",
         "CLAUDE_CODE_AUTO_MODE_SERVER=0",
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000",
     ):
@@ -283,8 +283,8 @@ def test_start_on_a_unix_socket_with_sandbox_settings(
     assert (seen["mode"], seen["check_host"], path.exists()) == (0o600, False, False)
     assert f"Copilot proxy listening on unix socket {path}" in out
     assert "Client key: none (socket is mode 0600: only your user can connect)" in out
-    assert "Models: only claude-sonnet-5.5, claude-opus-5.5, claude-haiku-5.5" in out
-    assert "does not list claude-opus-5.5, claude-haiku-5.5" in log.getvalue()
+    assert "Models: only claude-sonnet-5.6, claude-opus-5.6, claude-haiku-5.5" in out
+    assert "does not list claude-opus-5.6, claude-haiku-5.5" in log.getvalue()
     export = next(line for line in out.splitlines() if line.startswith("  export "))
     assert f"ANTHROPIC_UNIX_SOCKET={path}" in export
     assert "ANTHROPIC_BASE_URL=http://localhost" in export
@@ -300,8 +300,8 @@ def test_start_on_a_unix_socket_with_sandbox_settings(
     ("argv", "message"),
     [
         (("-H", "192.168.1.5"), "refusing to listen on 192.168.1.5 without a client key"),
-        (("-m", "gpt-4.1"), "gpt-4.1: only claude-sonnet-5.5"),
-        (("--context-edit", "off", "--mode", "native"), "must be one of off, tools, thinking, both"),
+        (("-m", "gpt-4.1"), "gpt-4.1: only claude-sonnet-5.6"),
+        (("--context-edit", "off", "--mode", "native"), "must be one of auto, off, tools, thinking, both"),
     ],
 )
 def test_start_refuses(argv: tuple[str, ...], message: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -337,7 +337,7 @@ def test_banner_without_claude_code_settings(
     out = banner(base, capsys, auth="k3y")
     assert "Upstream: https://api.githubcopilot.com via HTTP proxy proxy.local:3128" in out
     assert "Client key (send as Authorization: Bearer or x-api-key): k3y" in out
-    assert "context editing: tools (above 100000 input tokens" in out
+    assert "context editing: auto (on Haiku only: above 100000 input tokens" in out
 
 
 def test_banner_lines() -> None:
@@ -362,8 +362,8 @@ def test_models_line(base: str) -> None:
     assert cp.models_summary(catalog_for(tm), ["a", "b"]) == "Chat models (2): a, b"
     with captured_log() as log:
         line = cp.models_summary(catalog_for(tm, any_model=False), [])
-    assert line.startswith("Models: only claude-sonnet-5.5, claude-opus-5.5, claude-haiku-5.5 (every request")
-    assert "does not list claude-opus-5.5, claude-haiku-5.5" in log.getvalue()
+    assert line.startswith("Models: only claude-sonnet-5.6, claude-opus-5.6, claude-haiku-5.5 (every request")
+    assert "does not list claude-opus-5.6, claude-haiku-5.5" in log.getvalue()
 
 
 def test_claude_code_help_for_tcp_and_for_a_unix_socket(base: str, tmp_path: Path) -> None:
@@ -397,7 +397,7 @@ def test_values_from_the_environment_are_checked(monkeypatch: pytest.MonkeyPatch
     # COPILOT_PROXY_MODE=natve started, and sent every request over the translated route without a word
     for name, message in (("MODE", "--mode / COPILOT_PROXY_MODE must be one of auto, native, translate"),
                           ("COUNT_TOKENS", "COPILOT_PROXY_COUNT_TOKENS must be one of auto, native, estimate"),
-                          ("CONTEXT_EDIT", "COPILOT_PROXY_CONTEXT_EDIT must be one of off, tools")):
+                          ("CONTEXT_EDIT", "COPILOT_PROXY_CONTEXT_EDIT must be one of auto, off, tools")):
         with monkeypatch.context() as env:
             env.setenv(f"COPILOT_PROXY_{name}", "natve")
             with pytest.raises(SystemExit, match=message):
@@ -452,11 +452,11 @@ def test_start_with_sandbox_self_goes_through_the_sandbox_check(monkeypatch: pyt
 
 def test_claude_code_env_with_forced_models(base: str) -> None:
     catalog = catalog_for(FakeTokens(base))
-    env = cp.claude_code_env("http://127.0.0.1:4141", catalog, "gpt-test", "gpt-test", subagent="claude-sonnet-5.5")
+    env = cp.claude_code_env("http://127.0.0.1:4141", catalog, "gpt-test", "gpt-test", subagent="claude-sonnet-5.6")
     assert (env["ANTHROPIC_MODEL"], env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], env["CLAUDE_CODE_SUBAGENT_MODEL"]) == (
         "gpt-test",
         "gpt-test",
-        "claude-sonnet-5.5",
+        "claude-sonnet-5.6",
     )
     assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env  # Copilot lists no prompt limit for gpt-test
 
