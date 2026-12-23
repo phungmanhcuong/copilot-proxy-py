@@ -121,6 +121,7 @@ MAX_JSON_ITEMS = 2_000_000
 # Seconds a client may stay silent while the proxy waits for its request or for it to take the answer. Without
 # a limit, connections that never finish their request each hold a thread for ever.
 CLIENT_TIMEOUT = _env_int("COPILOT_PROXY_CLIENT_TIMEOUT", 120, 1, 3600)
+DISCARD_SECONDS = 5.0  # how long the rest of a refused request is read and dropped before the connection is closed
 API_HOST_SUFFIXES = (".githubcopilot.com", ".ghe.com")  # where the Copilot API may live (GitHub.com, GHE.com)
 # Idle connections to Copilot kept for the next request. Measured 2026-11: a new TLS connection to
 # api.individual.githubcopilot.com took 524 ms (median of 5); Copilot kept an idle connection open for 90 s and
@@ -1838,6 +1839,8 @@ class Handler(BaseHTTPRequestHandler):
         except Reject as exc:
             self.close_connection = self.close_connection or exc.close
             self._fail(exc.status, exc.message, exc.headers)
+            if exc.close:
+                self._discard_rest()
         except ConnectionError as exc:  # the client or Copilot went away
             LOG.info("Connection error: %s", exc)
             self.close_connection = True
@@ -1851,6 +1854,21 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             for up in self._upstreams:
                 up.close()
+
+    def _discard_rest(self) -> None:
+        """Read and drop what the client is still sending, for a few seconds at most. Closing with data unread resets
+        the connection, and a client that sends its whole request first then never sees the 401 or 413."""
+        if self.headers.get("Content-Length", "0") == "0" and not self.headers.get("Transfer-Encoding"):
+            return  # no body: nothing is on its way
+        end = time.monotonic() + DISCARD_SECONDS
+        try:
+            self.connection.shutdown(socket.SHUT_WR)  # the answer is complete
+            while time.monotonic() < end:
+                self.connection.settimeout(max(0.01, end - time.monotonic()))
+                if not self.connection.recv(65536):
+                    break
+        except OSError:
+            pass  # the client is gone or silent
 
     def _path(self) -> str:
         return urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"  # Claude Code adds ?beta=true
