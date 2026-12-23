@@ -2645,7 +2645,8 @@ def reexec_sandboxed(args: argparse.Namespace) -> None:
                              "not running inside the sandbox")
         return
     if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
-        raise SystemExit("--sandbox-self needs macOS sandbox-exec. On Linux, run the proxy under bwrap; see README.")
+        raise SystemExit("--sandbox-self needs macOS sandbox-exec. On Linux, run the proxy under bwrap; see "
+                         "docs/getting-started.md, The sandbox setup.")
     profile = self_sandbox_profile(args)
     # create the writable directories now: inside the sandbox their missing parents cannot be created
     private_dir(Path(args.token_file).expanduser().absolute().parent)

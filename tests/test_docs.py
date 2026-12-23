@@ -193,3 +193,11 @@ def test_messages_in_the_troubleshooting_table_are_the_code_messages() -> None:
 def test_every_test_file_has_a_row_in_contributing() -> None:
     listed = {code_spans(cells[0])[0] for cells in rows(section(ROOT / "CONTRIBUTING.md", "Check your change"))}
     assert listed == {p.name for p in (ROOT / "tests").glob("test_*.py")}
+
+
+def test_pages_the_code_points_to_have_the_section_it_names() -> None:
+    named = re.findall(r'see "\s*"(docs/[\w-]+\.md), ([^."]+)\.', SOURCE)
+    assert named
+    for page, heading in named:
+        assert section(ROOT / page, heading)
+    assert "see README" not in SOURCE
