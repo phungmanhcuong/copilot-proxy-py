@@ -121,6 +121,7 @@ MAX_JSON_ITEMS = 2_000_000
 # Seconds a client may stay silent while the proxy waits for its request or for it to take the answer. Without
 # a limit, connections that never finish their request each hold a thread for ever.
 CLIENT_TIMEOUT = _env_int("COPILOT_PROXY_CLIENT_TIMEOUT", 120, 1, 3600)
+WRITE_SIZE = 65536  # bytes sent to the client at once
 DISCARD_SECONDS = 5.0  # how long the rest of a refused request is read and dropped before the connection is closed
 API_HOST_SUFFIXES = (".githubcopilot.com", ".ghe.com")  # where the Copilot API may live (GitHub.com, GHE.com)
 # Idle connections to Copilot kept for the next request. Measured 2026-11: a new TLS connection to
@@ -1893,7 +1894,10 @@ class Handler(BaseHTTPRequestHandler):
             self._fail(exc.status, exc.message, exc.headers)
             if exc.close:
                 self._discard_rest()
-        except ConnectionError as exc:  # the client or Copilot went away
+        except ClientGone as exc:  # part of the answer is out: anything after it would be read as its content
+            LOG.info("%s", exc)
+            self.close_connection = True
+        except ConnectionError as exc:  # Copilot went away, or the client before its answer began
             LOG.info("Connection error: %s", exc)
             self.close_connection = True
             self._fail(502, f"Upstream connection error: {exc}")
@@ -1983,7 +1987,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        self._write(body)
         self._answered = True
 
     def _send_json(self, status: int, body: Any, extra: Optional[dict[str, str]] = None) -> None:
@@ -2000,7 +2004,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _chunk(self, data: bytes) -> None:
         if data:
-            self._send_stream(b"%x\r\n%s\r\n" % (len(data), data))
+            self._write(b"%x\r\n%s\r\n" % (len(data), data))
 
     def end_headers(self) -> None:
         try:
@@ -2008,14 +2012,17 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as exc:
             raise ClientGone(f"client gone: {exc}") from exc
 
-    def _send_stream(self, data: bytes) -> None:
+    def _write(self, data: bytes) -> None:
+        """Send part of an answer, in pieces: the client timeout counts for one write, not for one silence, so a
+        large answer to a client that reads slowly but steadily would be cut off."""
         try:
-            self.wfile.write(data)
+            for i in range(0, len(data), WRITE_SIZE):
+                self.wfile.write(data[i:i + WRITE_SIZE])
         except OSError as exc:
             raise ClientGone(f"client gone: {exc}") from exc
 
     def _end_chunks(self) -> None:
-        self._send_stream(b"0\r\n\r\n")
+        self._write(b"0\r\n\r\n")
         self._answered = True
 
     def _fail(self, status: int, message: str, headers: Optional[dict[str, str]] = None) -> None:
