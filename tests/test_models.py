@@ -310,7 +310,7 @@ def test_55_claude_code_settings(p55: Any) -> None:
             hdr.get("X-Initiator"),
         )
     kept = (200, 64000, ADAPTIVE, {"effort": "medium"}, 4, True, "agent")
-    fitted = (200, 32000, {"type": "enabled", "display": "omitted", "budget_tokens": 30976}, None, 3, False, "agent")
+    fitted = (200, 32000, ADAPTIVE, None, 3, False, "agent")  # Claude 4.7 and later refuse a fixed budget
     assert got == {"claude-sonnet-5.5": kept, "claude-opus-5.5": kept, "claude-haiku-5.5": fitted}, (
         "D3 Claude Code's settings: kept on Sonnet and Opus 5.5; fitted on Haiku 5.5; tool follow-up stays agent"
     )
@@ -321,6 +321,47 @@ def test_55_claude_code_settings(p55: Any) -> None:
     assert efforts == {"claude-sonnet-5.5": "high", "claude-opus-5.5": "xhigh"}, (
         "D4 effort xhigh: lowered to high on Sonnet 5.5, kept on Opus 5.5"
     )
+
+
+def test_55_settings_of_an_older_model(p55: Any) -> None:
+    # what a client set up for claude-sonnet-4-6 may send; every 5.5 model answers 400 to it (Anthropic's thinking
+    # configuration reference: "Thinking types by model" and "Sampling parameters")
+    old = {"max_tokens": 9000, "temperature": 0.2, "top_p": 0.9, "top_k": 5}
+    budget = {"type": "enabled", "budget_tokens": 4096, "display": "summarized"}
+    got = {}
+    for name in (SONNET, OPUS, HAIKU):
+        for kind, thinking in (("enabled", budget), ("disabled", {"type": "disabled"})):
+            assert call(p55, "POST", "/v1/messages", msg(name, **old, thinking=thinking))[0] == 200
+            body = STATE["seen"][-1][1]
+            assert not {"temperature", "top_p", "top_k"} & set(body)
+            got[body["model"], kind] = body.get("thinking")
+    adaptive = {"type": "adaptive", "display": "summarized"}
+    assert got == {
+        ("claude-sonnet-5.5", "enabled"): adaptive,
+        ("claude-sonnet-5.5", "disabled"): {"type": "between_tools"},
+        ("claude-opus-5.5", "enabled"): adaptive,
+        ("claude-opus-5.5", "disabled"): None,
+        ("claude-haiku-5.5", "enabled"): adaptive,
+        ("claude-haiku-5.5", "disabled"): {"type": "disabled"},  # the one that still allows it
+    }
+    call(p55, "POST", "/v1/messages", msg(SONNET, thinking={"type": "disabled"}, output_config={"effort": "max"}))
+    assert "thinking" not in STATE["seen"][-1][1]  # between_tools is refused above effort high
+    call(p55, "POST", "/v1/messages", msg(SONNET, thinking={"type": "disabled"}, output_config={"effort": "xhigh"}))
+    sent_body = STATE["seen"][-1][1]  # Copilot lists no xhigh for this model: lowered to high first
+    assert (sent_body["output_config"], sent_body["thinking"]) == ({"effort": "high"}, {"type": "between_tools"})
+
+
+def test_claude_version_of_a_model_id() -> None:
+    old = ["claude-3.5-sonnet", "claude-opus-41", "claude-sonnet-4-20250514", "claude-haiku-4.5", "gpt-5.6"]
+    new = ["claude-opus-4.7", "claude-opus-5", "claude-sonnet-5.5", "claude-haiku-5-5-20261007", "claude-fable-5.2"]
+    assert [cp.adaptive_only(m) for m in old + new] == [False] * 5 + [True] * 5
+
+
+def test_older_claude_models_keep_their_settings(fit: Any) -> None:
+    budget = {"type": "enabled", "budget_tokens": 2048}
+    a = sent(fit, HAIKU, max_tokens=9000, temperature=1, thinking=budget)
+    b = sent(fit, SONNET, temperature=0.2, thinking={"type": "disabled"})
+    assert (a["thinking"], a["temperature"], b["thinking"], b["temperature"]) == (budget, 1, {"type": "disabled"}, 0.2)
 
 
 def test_55_stream_token_count_and_openai_route(p55: Any) -> None:

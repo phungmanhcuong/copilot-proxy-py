@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+import copilot_proxy as cp
 from tests.helpers import (
     CHAT,
     CHAT_SSE,
@@ -116,9 +117,11 @@ def test_native_limits_and_headers(base: str) -> None:
     big = msg(max_tokens=100000, thinking={"type": "enabled", "budget_tokens": 80000})
     call(p, "POST", "/v1/messages", big)
     sent = STATE["seen"][-1][1]
-    assert (sent["max_tokens"], sent["thinking"]["budget_tokens"], sent["model"]) == (64000, 62976, NATIVE), (
-        "P13 native: max_tokens and thinking budget kept inside the model limit"
+    assert (sent["max_tokens"], sent["thinking"], sent["model"]) == (64000, {"type": "adaptive"}, NATIVE), (
+        "P13 native: max_tokens kept inside the model limit"
     )
+    cp.clamp_output(big, 64000)  # a model that takes a fixed budget
+    assert (big["max_tokens"], big["thinking"]["budget_tokens"]) == (64000, 62976), "P13 budget kept below max_tokens"
     hdr = {"anthropic-beta": "a-1, b-2", "anthropic-version": "2023-06-01", "x-secret": "no"}
     call(p, "POST", "/v1/messages", msg(), headers=hdr)
     up = {k.lower(): v for k, v in STATE["seen"][-1][2].items()}

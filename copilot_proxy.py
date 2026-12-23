@@ -1374,6 +1374,40 @@ def _fit_effort(config: Any, levels: list[str]) -> Any:
     return fitted
 
 
+def claude_version(model: str) -> tuple[int, ...]:
+    """(5, 5) for claude-sonnet-5.5, () for another model. A date or the 41 in claude-opus-41 is no version part."""
+    return tuple(int(n) for n in re.findall(r"(?<!\d)\d(?!\d)", model)[:2]) if model.startswith("claude") else ()
+
+
+def adaptive_only(model: str) -> bool:
+    """Claude 4.7 and later think adaptively and refuse a fixed thinking budget (400)."""
+    return claude_version(model) >= (4, 7)
+
+
+def fit_new_claude(body: dict[str, Any]) -> None:
+    """Claude 4.7 and later answer 400 to the settings of older models, and by default the proxy maps every older
+    model to such a one. Per Anthropic's thinking configuration reference and error list (2026-12): no fixed
+    thinking budget, so it becomes adaptive thinking; no temperature, top_p or top_k; and thinking cannot be
+    disabled on Fable, nor on Opus and Sonnet from 5.5 on. There the field has to be left out, which means adaptive
+    thinking; only Sonnet 5.5 has a replacement, between_tools, up to effort high."""
+    model = body.get("model", "")
+    if not adaptive_only(model):
+        return
+    for k in ("temperature", "top_p", "top_k"):
+        body.pop(k, None)
+    kind = _dict_get(body, "thinking").get("type")
+    if kind == "enabled":
+        kept = {k: v for k, v in body["thinking"].items() if k != "budget_tokens"}
+        body["thinking"] = {**kept, "type": "adaptive"}
+    elif kind == "disabled" and ("fable" in model or (claude_version(model) >= (5, 5) and "haiku" not in model)):
+        efforts = [_dict_get(holder, "output_config").get("effort") for holder in (body, *body["messages"])]
+        if model.startswith("claude-sonnet-5.5") and efforts[0] not in ("xhigh", "max") and not any(efforts[1:]):
+            body["thinking"] = {"type": "between_tools"}
+        else:
+            LOG.info("%s cannot run with thinking disabled; sent without the field (adaptive thinking)", model)
+            del body["thinking"]
+
+
 def fit_to_model(body: dict[str, Any], supports: dict[str, Any]) -> bool:
     """Fit a native request to what Copilot's model list says the model can do (`supports`). Claude Code sends
     the settings of the model it was told it has, and the proxy may have mapped that to another one:
@@ -1383,12 +1417,14 @@ def fit_to_model(body: dict[str, Any], supports: dict[str, Any]) -> bool:
       {"role": "system", "content": [], "output_config": {...}}.
     Without this Copilot answers 400 (measured: Claude Code 2.1.332, claude-haiku-4.5). Returns True when a
     per-turn message was removed; the caller then drops the per-turn beta too. Nothing is changed when the
-    model's capabilities are not known."""
+    model's capabilities are not known, except what fit_new_claude does."""
     if not supports:
+        fit_new_claude(body)
         return False
     th = body.get("thinking")
     budget = supports.get("max_thinking_budget")
     if isinstance(th, dict) and th.get("type") == "adaptive" and not supports.get("adaptive_thinking") \
+            and not adaptive_only(body.get("model", "")) \
             and isinstance(budget, int) and isinstance(body.get("max_tokens"), int):
         budget = min(budget, body["max_tokens"] - 1024)  # the same room for the answer as clamp_output leaves
         if budget >= 1024:
@@ -1416,6 +1452,7 @@ def fit_to_model(body: dict[str, Any], supports: dict[str, Any]) -> bool:
         else:
             removed = True
     body["messages"] = msgs
+    fit_new_claude(body)  # last: it reads the effort that is really sent
     return removed
 
 
