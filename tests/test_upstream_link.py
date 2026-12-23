@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
 import logging
 import socket
@@ -264,3 +265,23 @@ def test_an_answer_sent_before_the_whole_body_was_read_is_passed_on(monkeypatch:
     pool = cp.UpstreamPool()
     up = pool.post(f"http://127.0.0.1:{server.port}", "/v1/messages", {}, b"{}")
     assert (up.status, up.body(), len(server.received), pool._idle) == (413, b"too large", 1, {})
+
+
+def test_answer_with_connection_close_is_hung_up_on_when_it_is_no_longer_read() -> None:
+    hung_up = threading.Event()
+
+    class Streaming(RecorderHandler):
+        def handle(self) -> None:
+            super().handle()
+            self.request.settimeout(5)
+            with contextlib.suppress(OSError):
+                if not self.request.recv(1):
+                    hung_up.set()
+
+    server = Recorder(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: 1\n\n")
+    server.RequestHandlerClass = Streaming
+    serve(server)
+    up = cp.UpstreamPool().post(f"http://127.0.0.1:{server.port}", "/v1/messages", {}, b"{}")
+    assert next(up.lines()) == b"data: 1\n"
+    up.close()
+    assert hung_up.wait(2), "Copilot goes on writing an answer nobody reads"

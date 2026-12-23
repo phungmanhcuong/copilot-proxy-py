@@ -445,6 +445,7 @@ class UpstreamResponse:
         if self._complete and not self._resp.will_close:
             self._pool.give(self._key, link)
         else:
+            self._resp.close()  # with "Connection: close" the answer, not the link, holds the socket
             link.http.close()
 
 
