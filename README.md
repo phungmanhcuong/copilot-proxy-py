@@ -45,12 +45,12 @@ fake Copilot on 127.0.0.1 and the real proxy in front of it. It sends one reques
 <!-- output: python3 examples/quickstart/quickstart.py -->
 ```text
 Client sends:     POST /v1/messages model=claude-sonnet-4-6
-Copilot receives: POST /chat/completions model=claude-sonnet-5.5 messages=[{"role": "user", "content": "Say hello"}]
+Copilot receives: POST /chat/completions model=claude-sonnet-5.6 messages=[{"role": "user", "content": "Say hello"}]
 Client gets:      200 message model=claude-sonnet-4-6 stop_reason=end_turn
                   [{"type": "text", "text": "Hello from the fake Copilot."}]
 ```
 
-The proxy mapped `claude-sonnet-4-6` to the Claude 5.5 model of its family. The fake Copilot lists that model only
+The proxy mapped `claude-sonnet-4-6` to the default model of its family. The fake Copilot lists that model only
 with `/chat/completions`, so the proxy translated the Anthropic request to the OpenAI format and the answer back.
 
 ## How it works

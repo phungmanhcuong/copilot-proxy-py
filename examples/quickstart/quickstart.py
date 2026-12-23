@@ -23,7 +23,7 @@ import copilot_proxy as cp  # noqa: E402
 os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1"  # the fake Copilot is local: never via a proxy
 SEEN: list[tuple[str, dict[str, Any]]] = []
 # The fake Copilot lists one model, and only with /chat/completions: the proxy must translate.
-MODELS = {"data": [{"id": "claude-sonnet-5.5", "capabilities": {"type": "chat"},
+MODELS = {"data": [{"id": "claude-sonnet-5.6", "capabilities": {"type": "chat"},
                     "supported_endpoints": ["/chat/completions"]}]}
 ANSWER = {"id": "c1", "choices": [{"message": {"content": "Hello from the fake Copilot."}, "finish_reason": "stop"}],
           "usage": {"prompt_tokens": 9, "completion_tokens": 6}}

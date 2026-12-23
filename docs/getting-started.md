@@ -48,9 +48,9 @@ this; start Claude Code with it in a second terminal:
 ```bash
 ANTHROPIC_BASE_URL=http://127.0.0.1:4141 \
 ANTHROPIC_AUTH_TOKEN=dummy \
-ANTHROPIC_MODEL=claude-sonnet-5.5 \
-ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5.5 \
-ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5.5 \
+ANTHROPIC_MODEL=claude-sonnet-5.6 \
+ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5.6 \
+ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5.6 \
 ANTHROPIC_DEFAULT_HAIKU_MODEL=claude-haiku-5.5 \
 CLAUDE_CODE_SUBAGENT_MODEL=claude-haiku-5.5 \
 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
@@ -66,20 +66,20 @@ claude
 
 ## Models
 
-By default the proxy offers and uses only `claude-sonnet-5.5` (main), `claude-opus-5.5` and `claude-haiku-5.5`
+By default the proxy offers and uses only `claude-sonnet-5.6` (main), `claude-opus-5.6` and `claude-haiku-5.5`
 (subagents and background calls).
 
 - `/v1/models` lists only these three. Claude Code adds them to its `/model` picker only when
   `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` is set; it is off by default.
-- Every Claude request is mapped to the 5.5 model of its family (`claude-sonnet-4-6` → `claude-sonnet-5.5`,
-  `claude-haiku-4-5-20251001` → `claude-haiku-5.5`, `opus` → `claude-opus-5.5`). Any other name →
-  `claude-sonnet-5.5`.
+- Every Claude request is mapped to the default model of its family (`claude-sonnet-4-6` → `claude-sonnet-5.6`,
+  `claude-haiku-4-5-20251001` → `claude-haiku-5.5`, `opus` → `claude-opus-5.6`). Any other name →
+  `claude-sonnet-5.6`.
 - On the OpenAI routes (`/v1/chat/completions`, `/v1/responses`), a model outside the three families gets a 400.
 - At start the proxy warns if your Copilot account doesn't list one of the three. Requests for it then fail upstream
   (`model_not_supported`); the proxy doesn't fall back to an older model.
 - `--any-model` (env `COPILOT_PROXY_ANY_MODEL=1`) serves the full Copilot catalog. Claude names are then matched to
-  the listed ids (`claude-sonnet-4-6-20260101` → `claude-sonnet-4.6`). The 5.5 models are the defaults, and a family
-  without a 5.5 model falls back to the newest version listed (for example on legacy annual plans:
+  the listed ids (`claude-sonnet-4-6-20260101` → `claude-sonnet-4.6`). The three defaults are preferred, and a family
+  whose default is not listed falls back to the newest version listed (for example on legacy annual plans:
   `claude-sonnet-4.6`, `claude-opus-4.8`, `claude-haiku-4.5`).
 - Change the three ids with `COPILOT_PROXY_DEFAULT_SONNET`, `COPILOT_PROXY_DEFAULT_OPUS` and
   `COPILOT_PROXY_DEFAULT_HAIKU`. `-m` and `-s` force the model for normal and haiku-class requests; by default
@@ -89,7 +89,7 @@ By default the proxy offers and uses only `claude-sonnet-5.5` (main), `claude-op
 
 Auto mode is Claude Code's `--permission-mode auto` (or Shift+Tab). Measured with Claude Code 2.1.330:
 
-- Claude Code turns auto mode on only for models it supports. All three 5.5 models pass. `claude-haiku-4.5` doesn't,
+- Claude Code turns auto mode on only for models it supports. All three default models are supported ([list](https://code.claude.com/docs/en/permission-modes#eliminate-prompts-with-auto-mode)). `claude-haiku-4.5` doesn't,
   so with it Claude Code silently stays in ask mode and asks for every action.
 - With a direct Anthropic connection, the safety check of each action runs on Anthropic's server. Copilot rejects
   that request field (400 `safeguards: Extra inputs are not permitted`). Through this proxy Claude Code checks each
@@ -182,7 +182,7 @@ curl -s http://127.0.0.1:4141/stats       # tokens and cache-hit ratio since the
 | 403 `Origin '...' not allowed (use --cors-origin)` or `Browser request from another site not allowed` | The request comes from a web page | For your own web client: `--cors-origin https://your.app`. Never `'*'` |
 | 401 `Missing or wrong proxy key` | The proxy runs with `--auth-token` and the client did not send the key | Set `ANTHROPIC_AUTH_TOKEN` to the key (`-c` prints it), or send `x-api-key: KEY` |
 | 403 `Disabled. Start with --show-token to enable.` or `GET /token needs a client key` | `/token` is off unless you ask for it, and never open without a key on TCP | `--show-token` together with `--auth-token` or `--unix-socket`; avoid it on shared machines |
-| 400 `The requested model is not supported. (model_not_supported) This Copilot account does not serve ...` | The default mode uses only the three Claude 5.5 models and your account does not have that one | Start with `--any-model`; the message lists the Claude models your account has |
+| 400 `The requested model is not supported. (model_not_supported) This Copilot account does not serve ...` | The default mode uses only the three default Claude models and your account does not have that one | Start with `--any-model`; the message lists the Claude models your account has |
 | 400 `model ...: only ... are enabled` on `/v1/chat/completions` or `/v1/responses` | The same default, on the OpenAI routes | `--any-model` |
 | 400 `messages: must be a list`, `max_tokens: must be a positive integer`, `Invalid JSON body` | The request itself is malformed | Fix the client |
 | 400 `Content-Length and Transfer-Encoding together` | A client or a server in front sends both | Send one of them |

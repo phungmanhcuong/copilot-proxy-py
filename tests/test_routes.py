@@ -91,7 +91,7 @@ def test_default_mode_family_mapping(base: str) -> None:
     call(only, "POST", "/v1/messages", msg("claude-opus-4-8-20260101"))
     s, _, _ = call(only, "POST", "/v1/chat/completions", {"model": "gpt-4.1", "messages": USER})
     assert (STATE["seen"][-1][1]["model"], s, len(json.loads(call(only, "GET", "/v1/models")[2])["data"])) == (
-        "claude-opus-5.5",
+        "claude-opus-5.6",
         400,
         3,
     ), "P9 default: family mapping, other models refused on OpenAI routes"

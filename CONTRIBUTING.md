@@ -29,7 +29,7 @@ lines.
 | File | What it covers |
 |---|---|
 | `test_translation.py` | Request, response and stream translation between the Anthropic and OpenAI formats |
-| `test_models.py` | Model catalog and mapping, fit to the model, default mode with and without the Claude 5.5 models |
+| `test_models.py` | Model catalog and mapping, fit to the model, default mode with and without the default models |
 | `test_context_edit.py` | Context editing: the edits that are added, and Copilot refusing them |
 | `test_pure_helpers.py` | Retry wait, host names, token estimate, initiator and vision flags, usage log, token file |
 | `test_routes.py` | Native, translated and OpenAI routes, count_tokens, stats, health |
