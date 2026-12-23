@@ -169,3 +169,7 @@ def test_refused_request_without_a_body_is_closed_at_once(base: str) -> None:
             for _ in range(20):
                 s.sendall(b"x")
                 time.sleep(0.02)
+
+
+def test_unreadable_request_target_gets_an_answer(base: str) -> None:
+    assert raw_call(start_proxy(base), b"GET http://[ HTTP/1.1\r\nHost: localhost\r\n\r\n") == 404

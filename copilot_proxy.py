@@ -1890,7 +1890,10 @@ class Handler(BaseHTTPRequestHandler):
             pass  # the client is gone or silent
 
     def _path(self) -> str:
-        return urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"  # Claude Code adds ?beta=true
+        try:
+            return urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"  # Claude Code adds ?beta=true
+        except ValueError:  # "http://[": no such route, which is answered as for any other
+            return self.path
 
     def _check_access(self) -> None:
         """Block DNS rebinding (unexpected Host), cross-site browser requests (Origin not allowed) and, with
