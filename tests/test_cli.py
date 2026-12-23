@@ -393,6 +393,22 @@ def test_start_checks_before_anything_runs(monkeypatch: pytest.MonkeyPatch) -> N
         cp.check_start_args(parse("start", "--unix-socket", "/run/p.sock"))
 
 
+def test_values_from_the_environment_are_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    # COPILOT_PROXY_MODE=natve started, and sent every request over the translated route without a word
+    for name, message in (("MODE", "--mode / COPILOT_PROXY_MODE must be one of auto, native, translate"),
+                          ("COUNT_TOKENS", "COPILOT_PROXY_COUNT_TOKENS must be one of auto, native, estimate"),
+                          ("CONTEXT_EDIT", "COPILOT_PROXY_CONTEXT_EDIT must be one of off, tools")):
+        with monkeypatch.context() as env:
+            env.setenv(f"COPILOT_PROXY_{name}", "natve")
+            with pytest.raises(SystemExit, match=message):
+                cp.check_start_args(parse("start"))
+
+
+def test_port_out_of_range_is_one_line() -> None:
+    with pytest.raises(SystemExit, match="cannot listen on 127.0.0.1:70000"):
+        cp.build_server(parse("start", "-p", "70000"), *[None] * 4)
+
+
 def test_build_server_on_every_interface_warns(base: str) -> None:
     tm = FakeTokens(base)
     args = parse("start", "-H", "0.0.0.0", "-p", "0", "--auth-token", "k", "--context-edit", "off", "--mode", "native")

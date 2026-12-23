@@ -133,6 +133,8 @@ JSON_TYPE = "application/json; charset=utf-8"
 # request is over CLEAR_TRIGGER input tokens, Copilot replaces all but the last CLEAR_KEEP tool results with a
 # placeholder. Only added when the client sent no `context_management` of its own.
 CONTEXT_EDIT_MODES = ("off", "tools", "thinking", "both")
+ROUTE_MODES = ("auto", "native", "translate")
+COUNT_MODES = ("auto", "native", "estimate")
 CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27"
 CLEAR_TRIGGER = _env_int("COPILOT_PROXY_CLEAR_TRIGGER", 100000, 1000, 10_000_000)
 CLEAR_KEEP = _env_int("COPILOT_PROXY_CLEAR_KEEP", 3, 0, 1000)
@@ -2641,8 +2643,12 @@ def print_banner(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatal
 
 def check_start_args(args: argparse.Namespace) -> None:
     """What argparse cannot check for `start`: a value from the environment, a platform without Unix sockets."""
-    if args.context_edit not in CONTEXT_EDIT_MODES:  # an env default is not checked by argparse
-        raise SystemExit(f"--context-edit / COPILOT_PROXY_CONTEXT_EDIT must be one of {', '.join(CONTEXT_EDIT_MODES)}")
+    for names, value, allowed in (
+            ("--context-edit / COPILOT_PROXY_CONTEXT_EDIT", args.context_edit, CONTEXT_EDIT_MODES),
+            ("--mode / COPILOT_PROXY_MODE", args.mode, ROUTE_MODES),
+            ("--count-tokens / COPILOT_PROXY_COUNT_TOKENS", args.count_tokens, COUNT_MODES)):
+        if value not in allowed:  # an env default is not checked by argparse
+            raise SystemExit(f"{names} must be one of {', '.join(allowed)}")
     if args.unix_socket and not hasattr(socketserver, "UnixStreamServer"):
         raise SystemExit("--unix-socket is not available on this platform")
 
@@ -2655,7 +2661,7 @@ def tcp_server(args: argparse.Namespace, tm: TokenManager, catalog: ModelCatalog
                          "can reach the port could use your Copilot account. Add --auth-token auto.")
     try:
         server = ProxyServer((args.host, args.port), tm, catalog, guard, args.show_token, **kw)
-    except OSError as exc:
+    except (OSError, OverflowError) as exc:  # OverflowError: a port above 65535
         raise SystemExit(f"copilot_proxy: cannot listen on {args.host}:{args.port}: {exc}")
     shown = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
     # Our own local listener: plain HTTP by design (http.server has no TLS), so Sonar S5332 does not apply.
@@ -2748,11 +2754,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="extra Host header value to accept, e.g. a hostname that points at this machine (repeatable)")
     s.add_argument("--subagent-model", default=None,
                    help="model for Claude Code subagents in the printed env (default: the haiku model)")
-    s.add_argument("--mode", choices=("auto", "native", "translate"),
+    s.add_argument("--mode", choices=ROUTE_MODES,
                    default=os.environ.get("COPILOT_PROXY_MODE", "auto"),
                    help="auto: native /v1/messages pass-through for models that list it (keeps prompt caching), "
                         "else translate to /chat/completions")
-    s.add_argument("--count-tokens", choices=("auto", "native", "estimate"),
+    s.add_argument("--count-tokens", choices=COUNT_MODES,
                    default=os.environ.get("COPILOT_PROXY_COUNT_TOKENS", "auto"),
                    help="auto: exact count from Copilot when the model supports it, else a local estimate")
     s.add_argument("--usage-log", default=os.environ.get("COPILOT_PROXY_USAGE_LOG"),
