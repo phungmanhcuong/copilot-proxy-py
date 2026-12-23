@@ -49,7 +49,7 @@ python3 copilot_proxy.py start --unix-socket ~/.local/share/copilot-api/proxy.so
 | Flag | What it adds |
 |---|---|
 | `--unix-socket PATH` | No TCP port at all. The socket file is mode 0600 in a 0700 directory, so only your user can connect, and Claude Code's sandboxed commands cannot reach it unless you list it in `sandbox.network.allowUnixSockets` (don't) |
-| `-c --sandbox` | Prints Claude Code settings that keep the login away from what the model runs: `sandbox.filesystem.denyRead` and `permissions.deny Read(...)` for the login files, `allowUnsandboxedCommands: false`, and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` so commands do not inherit credentials from the environment |
+| `-c --sandbox` | Prints Claude Code settings that keep the login away from what the model runs: `sandbox.filesystem.denyRead` and `permissions.deny Read(...)` for the login files, `allowUnsandboxedCommands: false`, and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` so commands do not inherit credentials from the environment (except `GH_TOKEN` and `GITHUB_TOKEN`, which it leaves in place) |
 | `--sandbox-self` (macOS) | Runs the proxy itself under `sandbox-exec`: no access to your home directory except its own script, login, log and socket, and no permission to start other programs |
 
 Notes:
@@ -57,6 +57,8 @@ Notes:
   Claude Code; from `settings.json` they apply too late. `-c` prints the `export` line.
 - The sandbox settings change how Claude Code runs every command (network and file access). Read what `-c --sandbox`
   prints before you put it into `.claude/settings.json`.
+- Claude Code's sandbox limits mistakes and simple attacks. Its documentation says it "isn't a security boundary":
+  for work on code you don't trust, run Claude Code itself in a container or a virtual machine.
 - The proxy refuses `--sandbox-self` if its token file, socket or log would sit directly in the home directory.
 
 ### 3. TCP with a client key
@@ -244,9 +246,9 @@ None of these calls reaches Copilot.
   does not support this. Heavy or automated use can trigger abuse detection and get Copilot access suspended. `-r` and
   `--manual` slow things down.
 - **Cost.** With `--any-model`, a model name the account does not list falls back to a Sonnet model, and Opus costs
-  several times more than Sonnet. Pin the models with `-m` and `-s`, set `--subagent-model`, and watch `GET /stats`.
-- **Local denial of service.** A local program can still open many connections (each is dropped after the client
-  timeout) or send bodies up to the limits.
+  two to three times as much as Sonnet. Pin the models with `-m` and `-s`, set `--subagent-model`, and watch `GET /stats`.
+- **Local denial of service.** A local program can still open many connections (each is dropped once it is silent for
+  the client timeout; one that keeps sending a byte now and then is not) or send bodies up to the limits.
 - **Rare duplicate request.** If Copilot closes a kept connection at the moment a request is sent, the proxy sends
   that request once more on a new connection.
 - **Other platforms.** `--sandbox-self` is macOS only. The Linux `bwrap` line in [Getting started](docs/getting-started.md#the-sandbox-setup) is not tested.

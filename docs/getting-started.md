@@ -69,7 +69,8 @@ claude
 By default the proxy offers and uses only `claude-sonnet-5.5` (main), `claude-opus-5.5` and `claude-haiku-5.5`
 (subagents and background calls).
 
-- `/v1/models` lists only these three, so Claude Code's model picker shows only them.
+- `/v1/models` lists only these three. Claude Code adds them to its `/model` picker only when
+  `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` is set; it is off by default.
 - Every Claude request is mapped to the 5.5 model of its family (`claude-sonnet-4-6` → `claude-sonnet-5.5`,
   `claude-haiku-4-5-20251001` → `claude-haiku-5.5`, `opus` → `claude-opus-5.5`). Any other name →
   `claude-sonnet-5.5`.
@@ -96,8 +97,12 @@ Auto mode is Claude Code's `--permission-mode auto` (or Shift+Tab). Measured wit
   like a prompt.
 - `CLAUDE_CODE_AUTO_MODE_SERVER=0` (printed by `-c`) makes Claude Code use its own classifier from the start. Without
   it the first request fails once and Claude Code prints a notice that the session "isn't eligible".
-- Claude Code says a later release will remove this fallback for sessions behind a gateway. After that, checked
-  actions are asked about or denied.
+- **This ends on 16 February 2027.** From then on Claude Code 2.1.345 and later ignores
+  `CLAUDE_CODE_AUTO_MODE_SERVER=0` and no longer sends its own classifier requests; behind a gateway that cannot pass
+  on the server's check, such as this proxy, checked actions are asked about or denied
+  ([Anthropic's page](https://code.claude.com/docs/en/auto-mode-classifier-billing)). Behind a gateway this can already
+  happen now when feature flags are not fetched, which `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` (printed by `-c`)
+  turns off.
 
 ## The sandbox setup
 
@@ -126,7 +131,8 @@ python3 copilot_proxy.py start --unix-socket ~/.local/share/copilot-api/proxy.so
   - `sandbox.filesystem.denyRead` for the login files;
   - `permissions.deny` `Read(//…)` rules for the Read tool;
   - `allowUnsandboxedCommands: false`;
-  - `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, so Bash, hooks and MCP servers don't inherit credentials.
+  - `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, so Bash, hooks and MCP servers don't inherit credentials. It leaves
+    `GH_TOKEN` and `GITHUB_TOKEN` in place, so don't combine it with `--use-env-token`.
 - `--sandbox-self` (macOS) runs the proxy under `sandbox-exec`. It can't read or write the home directory except its
   own script, login, log and socket, and it can't start other programs. The proxy refuses to start if its token
   file, socket or log sits directly in the home directory, because allowing that directory would open all of it.

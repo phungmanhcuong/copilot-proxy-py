@@ -158,7 +158,9 @@ The [troubleshooting table](getting-started.md#troubleshooting) lists each messa
 Copilot bills in one of two ways:
 - **Legacy annual plans** pay **premium requests**: one per prompt *you* send, multiplied by the model's rate
   (Haiku 4.5 = 0.33, Sonnet 4.6 = 9, Opus 4.8 = 27). Tool-call follow-ups are free.
-- **Usage-based plans** (since June 2026) pay **per token**, and a cached input token costs a tenth of an uncached one.
+- **Usage-based plans** (since June 2026) pay **per token**, and a cached input token costs a
+  twentieth (Sonnet and Opus 5.5) or a tenth (Haiku 5.5 and the 4.x models) of an uncached one
+  ([GitHub's prices](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing), December 2026).
 
 The proxy cuts both:
 
@@ -168,7 +170,7 @@ The proxy cuts both:
 | **Server-side context editing** (`clear_tool_uses_20250919`, as the official Copilot client sends it): once a request is over 100,000 input tokens, Copilot replaces old tool results with a placeholder. The proxy adds it next to Claude Code's own `context_management` and the needed beta. It clears in **steps of 10 tool uses** (keeping at least the last 3), so the cleared part, and the prompt cache, stay unchanged between steps. `thinking` adds `clear_thinking_20251015` (keep the last thinking turn) when thinking is on. If Copilot rejects the addition, the request is re-sent as the client sent it. | `--context-edit` (default `tools`); env `COPILOT_PROXY_CLEAR_TRIGGER` (100000), `COPILOT_PROXY_CLEAR_STEP` (10), `COPILOT_PROXY_CLEAR_KEEP` (3) | One request with 4 tool results: 20,032 → 5,656 input tokens, answer correct. Growing tool loop (trigger lowered to 5,000): stepped clearing sent 11.6k–15.2k cached tokens per turn instead of 28.6k–32.2k and wrote only the new 1,774 tokens per turn; a full cache rewrite happens only every 10 tool uses. A fixed `keep: 3` (the official client's setting) rewrote the whole cache on every turn. Long sessions also reach Claude Code's auto-compaction (a new, billed prompt) later. |
 | **Exact `count_tokens`** from Copilot's native endpoint, so Claude Code compacts at the right time | `--count-tokens auto` (default), `native`, `estimate` | native count = real input tokens on 5 of 5 requests; the old local estimate was off by 25.5% on average (−52% with tool definitions) |
 | **Agent follow-ups marked as agent:** turns that only carry tool results are sent with `X-Initiator: agent` and are not billed as new prompts | always on | 4 Haiku task runs (12 model calls) cost 1 premium request (4 × 0.33) |
-| **Subagents on the cheap model:** `start -c` prints `CLAUDE_CODE_SUBAGENT_MODEL` = the Haiku model, because every subagent starts with a fresh, billed prompt | `--subagent-model` | 0.33 instead of 9 premium requests per subagent on legacy plans |
+| **Subagents on the cheap model:** `start -c` prints `CLAUDE_CODE_SUBAGENT_MODEL` = the Haiku model, because every subagent starts with a fresh, billed prompt. A model named in the agent's definition, or by Claude when it starts the agent, wins over it; `CLAUDE_CODE_SUBAGENT_MODEL_FORCE=1` changes that | `--subagent-model` | 0.33 instead of 9 premium requests per subagent on legacy plans |
 | **Compaction window = Copilot's prompt limit:** `start -c` prints `CLAUDE_CODE_AUTO_COMPACT_WINDOW` from `/models` (200,000 for Sonnet 4.6), so a long session compacts before Copilot rejects it | printed env | – |
 | **Output clamp:** `max_tokens` is capped at the model's output limit, and `thinking.budget_tokens` is kept below it, so a request is never rejected and re-sent | always on | – |
 | **Fit to the model:** Claude Code sends the settings of the model it was told it has (adaptive thinking, an effort level, a per-turn effort message). When the proxy maps the request to a model without them, it turns adaptive thinking into a fixed budget and lowers or removes the effort, using the capabilities in Copilot's model list. The other way round, Claude 4.7 and later refuse a fixed thinking budget, `temperature`, `top_p` and `top_k`, and Opus and Sonnet 5.5 refuse `thinking: disabled` ([Anthropic's table](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration)): the budget becomes adaptive thinking, `disabled` becomes `between_tools` on Sonnet 5.5, and the other refused fields are left out (without the field, Opus 5.5 thinks) | always on | Claude Code 2.1.332 set to `claude-fable-5-2`, served by `claude-haiku-4.5`: before, 2 of 2 requests got a 400 and the run failed; after, 2 requests, none rejected, correct answer |
@@ -178,7 +180,8 @@ The proxy cuts both:
 Claude Code settings that also cut tokens (all exist in Claude Code 2.1.330):
 - `MAX_MCP_OUTPUT_TOKENS` caps large MCP tool outputs.
 - `ENABLE_TOOL_SEARCH` loads MCP tool definitions only when they are needed.
-- `CLAUDE_CODE_EFFORT_LEVEL` and `MAX_THINKING_TOKENS` limit thinking.
+- `CLAUDE_CODE_EFFORT_LEVEL` limits thinking. `MAX_THINKING_TOKENS` does so only on models without adaptive
+  thinking, so not on the 5.5 models.
 - `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` makes compaction start earlier.
 
 Don't set `DISABLE_PROMPT_CACHING`.

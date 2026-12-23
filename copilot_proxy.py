@@ -2527,6 +2527,7 @@ def claude_code_env(base: str, catalog: ModelCatalog, primary: Optional[str], sm
         # Auto mode: Copilot rejects the server-side review (400 "safeguards: Extra inputs are not permitted",
         # measured), so Claude Code would fall back to its own classifier after a failed request and a notice.
         # 0 = use its own classifier from the start. Each checked action is then one more model request.
+        # Claude Code ignores the 0 from 2027-02-16 on (code.claude.com/docs/en/auto-mode-classifier-billing).
         "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
     }
     window = catalog.max_prompt_tokens(sonnet)
