@@ -402,6 +402,9 @@ def test_values_from_the_environment_are_checked(monkeypatch: pytest.MonkeyPatch
             env.setenv(f"COPILOT_PROXY_{name}", "natve")
             with pytest.raises(SystemExit, match=message):
                 cp.check_start_args(parse("start"))
+    monkeypatch.setenv("COPILOT_PROXY_AUTH_TOKEN", " ")  # a key was asked for: never start open to all instead
+    with pytest.raises(SystemExit, match="COPILOT_PROXY_AUTH_TOKEN is empty"):
+        cp.check_start_args(parse("start"))
 
 
 def test_port_out_of_range_is_one_line() -> None:

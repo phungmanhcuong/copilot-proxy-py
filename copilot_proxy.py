@@ -2719,6 +2719,8 @@ def check_start_args(args: argparse.Namespace) -> None:
             ("--count-tokens / COPILOT_PROXY_COUNT_TOKENS", args.count_tokens, COUNT_MODES)):
         if value not in allowed:  # an env default is not checked by argparse
             raise SystemExit(f"{names} must be one of {', '.join(allowed)}")
+    if args.auth_token is not None and not args.auth_token.strip():  # for example from a failed $(...)
+        raise SystemExit("--auth-token / COPILOT_PROXY_AUTH_TOKEN is empty: give a key, or unset it to run without one")
     if args.unix_socket and not hasattr(socketserver, "UnixStreamServer"):
         raise SystemExit("--unix-socket is not available on this platform")
 
