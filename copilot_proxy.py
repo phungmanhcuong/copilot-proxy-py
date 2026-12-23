@@ -103,6 +103,7 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 
 
 DEFAULT_PORT = 4141
+PING_SECONDS = 5.0  # longest silence towards the client while Copilot sends tool arguments, which are held back
 DEFAULT_HOST = "127.0.0.1"
 # Upstream 429/5xx retries before streaming. Default 0: Claude Code's SDK already retries on Retry-After (which
 # the proxy forwards), and a rejected 429/5xx costs no tokens, so proxy-side retries only help other clients.
@@ -1207,6 +1208,7 @@ class StreamTranslator:
         self.open_type: Optional[str] = None
         self.tools: dict[int, dict[str, Any]] = {}
         self.usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
+        self._last_sent = time.monotonic()
 
     def _start(self, ev: list[bytes]) -> None:
         if self.started:
@@ -1264,6 +1266,15 @@ class StreamTranslator:
                     slot["args"].append(fn["arguments"])
             if choice.get("finish_reason"):
                 self.finish = str(choice["finish_reason"])
+        return ev
+
+    def with_ping(self, ev: list[bytes]) -> list[bytes]:
+        """The events of one chunk, or a ping when there was none for PING_SECONDS. While tool arguments are held
+        back it shows Claude Code that the stream is alive, and the proxy whether the client is still there."""
+        if not ev and self.started and time.monotonic() - self._last_sent >= PING_SECONDS:
+            ev = [sse("ping", {"type": "ping"})]
+        if ev:
+            self._last_sent = time.monotonic()
         return ev
 
     def finalize(self) -> list[bytes]:
@@ -2265,7 +2276,7 @@ class Handler(BaseHTTPRequestHandler):
             chunk = _json_object(data)
             if chunk.get("error"):
                 raise stream_error(chunk["error"])
-            self._chunk(b"".join(tr.feed(chunk)))
+            self._chunk(b"".join(tr.with_ping(tr.feed(chunk))))
         if not (done or tr.finish):
             raise UpstreamError("Copilot closed the stream before the answer was complete")
         self._chunk(b"".join(tr.finalize()))

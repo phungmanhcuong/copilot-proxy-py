@@ -6,13 +6,14 @@ from __future__ import annotations
 import contextlib
 import http.client
 import io
+import itertools
 import json
 import logging
 import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 import copilot_proxy as cp
 
@@ -132,7 +133,7 @@ class Upstream(BaseHTTPRequestHandler):
     def _json(self, status: int, body: Any, headers: Optional[dict[str, str]] = None) -> None:
         self._raw(status, json.dumps(body).encode(), headers)
 
-    def _sse(self, events: list[str]) -> None:
+    def _sse(self, events: Iterable[str]) -> None:
         """Chunked, one chunk per event, like the real API."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -177,11 +178,24 @@ class Upstream(BaseHTTPRequestHandler):
         else:
             self._json(200, NATIVE_ANSWER)
 
+    @staticmethod
+    def _slowly(piece: str, count: int) -> Iterator[str]:
+        for _ in range(count):
+            time.sleep(0.01)
+            STATE["pieces"] += 1
+            yield piece
+
     def _chat(self, body: dict[str, Any], step: str) -> None:
         if step == "stream-error":
             self._sse([chat_chunk({"content": "hi"}), 'data: {"error":{"message":"boom"}}\n\n'])
         elif step == "stream-cut":
             self._sse([chat_chunk({"content": "hi"})])
+        elif step == "long-tool-call":  # one argument piece every 10 ms, for 5 s or until the proxy hangs up
+            piece = chat_chunk({"tool_calls": [{"index": 0, "function": {"arguments": "x"}}]})
+            STATE["pieces"] = 0
+            with contextlib.suppress(OSError):
+                self._sse(itertools.chain([chat_chunk({"content": "hi"})], self._slowly(piece, 500)))
+            self.close_connection = True
         elif step == "surrogate-reply":
             self._raw(200, b'{"id":"c1","choices":[{"message":{"content":"x\\ud83d"},"finish_reason":"stop"}]}')
         elif body.get("stream"):

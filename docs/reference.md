@@ -132,6 +132,8 @@ Anthropic format (`{"type": "error", "error": {...}}`), and the OpenAI format on
   three models; with `--any-model` it answers 502 until the model list can be loaded.
 - After a stream has started, a failure is sent as an `event: error`. On the translated route this includes an
   error object inside Copilot's stream and a stream that ends before its finish reason.
+- On the translated route tool calls are sent whole, once their arguments are complete. While Copilot is still sending
+  them the client gets a `ping` event every 5 seconds, so it does not take the stream for a stalled one.
 - Text cut in the middle of an emoji (half a surrogate pair) is forwarded as it arrived.
 
 The [troubleshooting table](getting-started.md#troubleshooting) lists each message and what to do.

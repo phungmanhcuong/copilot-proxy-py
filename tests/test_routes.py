@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import socket
+import time
 
 import pytest
 
@@ -188,3 +190,28 @@ def test_a_bug_in_the_proxy_is_answered_with_500(base: str, monkeypatch: pytest.
     assert (openai[0], json.loads(openai[2])["error"]["message"]) == (500, "Proxy error: RuntimeError: catalog broke")
     assert "Traceback" in log.getvalue()  # the operator sees where it happened
     assert call(p, "GET", "/health")[0] == 200
+
+
+def test_client_hears_pings_while_a_tool_call_is_held_back(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cp, "PING_SECONDS", 0.0, raising=False)
+    _, _, b = call(start_proxy(base), "POST", "/v1/messages", msg(CHAT, stream=True))
+    names = [e for e, _ in events(b)]
+    assert names.index("content_block_delta") < names.index("ping") < len(names) - 1
+    monkeypatch.setattr(cp, "PING_SECONDS", 5.0, raising=False)
+    _, _, b = call(start_proxy(base), "POST", "/v1/messages", msg(CHAT, stream=True))
+    assert "ping" not in [e for e, _ in events(b)]
+
+
+def test_cancelled_client_ends_a_long_tool_call_upstream(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cp, "PING_SECONDS", 0.05, raising=False)
+    proxy = start_proxy(base)
+    STATE["script"] = ["long-tool-call"]
+    body = json.dumps(msg(CHAT, stream=True)).encode()
+    with socket.create_connection(proxy.server_address, timeout=10) as s:
+        s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        assert s.recv(65536).startswith(b"HTTP/1.1 200")
+    seen = -1
+    while seen != STATE["pieces"]:  # until Copilot stops sending
+        seen = STATE["pieces"]
+        time.sleep(0.2)
+    assert seen < 250, "Copilot kept writing the whole answer for a client that was gone"
