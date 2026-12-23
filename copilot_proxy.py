@@ -2797,6 +2797,8 @@ def main() -> None:
     except (UpstreamError, OSError) as exc:  # no network, login refused, port in use: one line, no traceback
         LOG.debug("failed", exc_info=True)
         raise SystemExit(f"copilot_proxy: {exc}")
+    except KeyboardInterrupt:  # Ctrl+C before the proxy listens, for example while waiting for the device login
+        raise SystemExit("\ncopilot_proxy: stopped") from None
 
 
 if __name__ == "__main__":

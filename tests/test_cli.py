@@ -143,6 +143,19 @@ def test_main_runs_the_command_and_reports_errors_in_one_line(
         cp.main()
 
 
+def test_ctrl_c_while_waiting_for_the_login_is_no_traceback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupted(*_args: Any, **_kw: Any) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cp, "run_device_auth_flow", interrupted)
+    monkeypatch.setattr(sys, "argv", ["copilot_proxy.py", "auth"])
+    try:
+        with pytest.raises(SystemExit, match="copilot_proxy: stopped"):
+            cp.main()
+    except KeyboardInterrupt:  # would end the whole test run
+        pytest.fail("Ctrl+C came through")
+
+
 def test_main_needs_a_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(sys, "argv", ["copilot_proxy.py"])
     with pytest.raises(SystemExit) as exit_info:
