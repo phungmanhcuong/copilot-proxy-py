@@ -1615,6 +1615,9 @@ def anthropic_error(status: int, message: str) -> dict[str, Any]:
     return {"type": "error", "error": {"type": ERROR_TYPES.get(status, "api_error"), "message": message}}
 
 
+_WHOLE_EVENTS = re.compile(rb".*\n\r?\n", re.DOTALL)  # an SSE event ends with an empty line
+
+
 class Reject(Exception):
     """Ends the current request with this status and message. Raised where a check fails, answered in one place
     (Handler._handle). close=True also ends the connection: the request body was not read."""
@@ -1950,24 +1953,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _relay(self, up: UpstreamResponse, on_data: Callable[[dict[str, Any]], None],
                marks: tuple[bytes, ...] = (b'"usage"',)) -> None:
-        """Forward Copilot's SSE stream unchanged, in the pieces it arrives in. `on_data` gets the JSON of every
+        """Forward Copilot's SSE stream unchanged, in the pieces it arrives in, as far as they are whole events: if
+        Copilot breaks off, the error event must not end up inside half an event. `on_data` gets the JSON of every
         `data:` line that contains one of `marks` (the lines with the token counts)."""
-        def scan(lines: list[bytes]) -> None:
-            for line in lines:
+        def forward(data: bytes) -> None:
+            self._chunk(data)
+            for line in data.split(b"\n") if any(m in data for m in marks) else ():
                 if line.startswith(b"data:") and any(m in line for m in marks):
                     on_data(_json_object(line[5:]))
 
         self._begin_sse()
         tail = b""
         for block in up.blocks():
-            self._chunk(block)
             data = tail + block
-            if any(m in data for m in marks):
-                *lines, tail = data.split(b"\n")
-                scan(lines)
-            else:  # no line in it has a mark: keep only the unfinished last line
-                tail = data[data.rfind(b"\n") + 1:]
-        scan([tail])
+            whole = _WHOLE_EVENTS.match(data)
+            end = whole.end() if whole else 0
+            forward(data[:end])
+            tail = data[end:]
+        forward(tail)
         self._end_chunks()
 
     # -- request -----------------------------------------------------------

@@ -144,3 +144,14 @@ def test_quota_error_keeps_its_type_and_the_advice_not_to_retry(base: str) -> No
         "false",
         {"type": "billing_error", "message": "quota exceeded"},
     )
+
+
+def test_native_stream_that_breaks_off_inside_an_event_ends_in_a_readable_error(base: str) -> None:
+    STATE["script"] = ["dies-in-an-event"]
+    s, _, b = call(start_proxy(base), "POST", "/v1/messages", msg(stream=True))
+    # events() parses the JSON of every event, as Claude Code does
+    assert (s, [e for e, _ in events(b)], events(b)[-1][1]["error"]["type"]) == (
+        200,
+        ["message_start", "error"],
+        "api_error",
+    )

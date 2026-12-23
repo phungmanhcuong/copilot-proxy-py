@@ -134,8 +134,8 @@ class Upstream(BaseHTTPRequestHandler):
     def _json(self, status: int, body: Any, headers: Optional[dict[str, str]] = None) -> None:
         self._raw(status, json.dumps(body).encode(), headers)
 
-    def _sse(self, events: Iterable[str]) -> None:
-        """Chunked, one chunk per event, like the real API."""
+    def _sse(self, events: Iterable[str], complete: bool = True) -> None:
+        """Chunked, one chunk per event, like the real API. Not complete: the end of the body is missing."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
@@ -143,7 +143,8 @@ class Upstream(BaseHTTPRequestHandler):
         for e in events:
             raw = e.encode()
             self.wfile.write(b"%x\r\n%s\r\n" % (len(raw), raw))
-        self.wfile.write(b"0\r\n\r\n")
+        if complete:
+            self.wfile.write(b"0\r\n\r\n")
 
     def do_GET(self) -> None:
         if STATE["models_ok"]:
@@ -167,14 +168,17 @@ class Upstream(BaseHTTPRequestHandler):
         elif step == "close-header":
             self._json(200, {"input_tokens": 42}, {"Connection": "close"})
         elif self.path == "/v1/messages":
-            self._messages(body)
+            self._messages(body, step)
         elif self.path == "/chat/completions":
             self._chat(body, step)
         else:
             self._json(*OTHER_ROUTES.get(self.path, (404, {"error": "unknown endpoint"})))
 
-    def _messages(self, body: dict[str, Any]) -> None:
-        if body.get("stream"):
+    def _messages(self, body: dict[str, Any], step: str) -> None:
+        if step == "dies-in-an-event":
+            self.close_connection = True
+            self._sse([NATIVE_SSE[0], NATIVE_SSE[1][:-30]], complete=False)
+        elif body.get("stream"):
             self._sse(NATIVE_SSE)
         else:
             self._json(200, NATIVE_ANSWER)
