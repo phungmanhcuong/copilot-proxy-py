@@ -365,3 +365,10 @@ def test_usage_request_and_copilot_headers(monkeypatch: pytest.MonkeyPatch) -> N
     assert (agent["X-Initiator"], agent["Copilot-Vision-Request"]) == ("agent", "true")
     assert (user["Editor-Version"], user["X-GitHub-Api-Version"]) == (cp.EDITOR_VERSION, cp.COPILOT_API_VERSION)
     assert user["X-Request-Id"] != agent["X-Request-Id"]
+
+
+def test_damaged_login_is_refused_without_showing_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cp, "GITHUB_API_BASE_URL", "http://127.0.0.1:1")
+    with pytest.raises(cp.UpstreamError, match="line break inside; log in again") as error:
+        cp.copilot_token_works("gho_first\nsecond")
+    assert "gho_" not in str(error.value)

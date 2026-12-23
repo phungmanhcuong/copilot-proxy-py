@@ -501,6 +501,8 @@ def github_headers(github_token: Optional[str] = None) -> dict[str, str]:
         "X-GitHub-Api-Version": GITHUB_API_VERSION,
     }
     if github_token:
+        if re.search(r"\s", github_token):  # http.client would refuse it with an error that shows the login
+            raise UpstreamError("The GitHub login has a space or a line break inside; log in again (auth)")
         h["Authorization"] = f"token {github_token}"
     return h
 
