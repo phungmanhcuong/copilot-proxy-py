@@ -1467,16 +1467,30 @@ def claude_version(model: str) -> tuple[int, ...]:
 
 
 def adaptive_only(model: str) -> bool:
-    """Claude 4.7 and later think adaptively and refuse a fixed thinking budget (400)."""
+    """Claude 4.7 and later think adaptively; a fixed thinking budget is documented as refused (400)."""
     return claude_version(model) >= (4, 7)
+
+
+def thinking_off(model: str, body: dict[str, Any]) -> Optional[str]:
+    """The `thinking` type that switches thinking off on this model (Claude 4.7 or later), None when there is none.
+    Checked against the models, 2026-12: Sonnet 5.5 takes only between_tools; Haiku 5.5 takes disabled; the other
+    models from 5.5 on, and Fable, take neither. At effort xhigh or max, and when a message in the conversation
+    sets another effort, none does. (Claude Code repeats the same effort with every prompt.)"""
+    version = claude_version(model)
+    efforts = [_dict_get(holder, "output_config").get("effort") for holder in (body, *body["messages"])]
+    if "fable" in model or (version >= (5, 5) and "haiku" not in model and not model.startswith("claude-sonnet-5.5")):
+        return None
+    limited = version >= (5, 5) or (version >= (5,) and "opus" in model)
+    if limited and (efforts[0] in ("xhigh", "max") or any(e not in (None, efforts[0]) for e in efforts[1:])):
+        return None
+    return "between_tools" if version == (5, 5) and "sonnet" in model else "disabled"
 
 
 def fit_new_claude(body: dict[str, Any]) -> None:
     """Claude 4.7 and later answer 400 to the settings of older models, and by default the proxy maps every older
     model to such a one. Per Anthropic's thinking configuration reference and error list (2026-12): no fixed
-    thinking budget, so it becomes adaptive thinking; no temperature, top_p or top_k; and thinking cannot be
-    disabled on Fable, nor on Opus and Sonnet from 5.5 on. There the field has to be left out, which means adaptive
-    thinking; only Sonnet 5.5 has a replacement, between_tools, up to effort high."""
+    thinking budget, so it becomes adaptive thinking; no temperature, top_p or top_k; and thinking off only in the
+    form the model has. Where it has none the field is left out, which means adaptive thinking."""
     model = body.get("model", "")
     if not adaptive_only(model):
         return
@@ -1486,12 +1500,12 @@ def fit_new_claude(body: dict[str, Any]) -> None:
     if kind == "enabled":
         kept = {k: v for k, v in body["thinking"].items() if k != "budget_tokens"}
         body["thinking"] = {**kept, "type": "adaptive"}
-    elif kind == "disabled" and ("fable" in model or (claude_version(model) >= (5, 5) and "haiku" not in model)):
-        efforts = [_dict_get(holder, "output_config").get("effort") for holder in (body, *body["messages"])]
-        if model.startswith("claude-sonnet-5.5") and efforts[0] not in ("xhigh", "max") and not any(efforts[1:]):
-            body["thinking"] = {"type": "between_tools"}
+    elif kind in ("disabled", "between_tools"):
+        off = thinking_off(model, body)
+        if off:
+            body["thinking"] = {"type": off}
         else:
-            LOG.info("%s cannot run with thinking disabled; sent without the field (adaptive thinking)", model)
+            LOG.info("%s cannot run with thinking off at this effort; sent without the field (adaptive)", model)
             del body["thinking"]
 
 

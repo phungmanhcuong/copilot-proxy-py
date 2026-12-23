@@ -367,6 +367,29 @@ def test_55_settings_of_an_older_model(p55: Any) -> None:
     assert (sent_body["output_config"], sent_body["thinking"]) == ({"effort": "high"}, {"type": "between_tools"})
 
 
+@pytest.mark.parametrize("asked", ["disabled", "between_tools"])
+def test_thinking_off_in_the_form_each_model_accepts(asked: str) -> None:
+    """What the real models answered to each form on 2026-12-23; the forms left out here were refused with 400."""
+
+    def sent_for(model: str, effort: str, *turns: str) -> Any:
+        messages = [*USER, *({"role": "system", "content": [], "output_config": {"effort": t}} for t in turns)]
+        body = {"model": model, "messages": messages, "thinking": {"type": asked}, "output_config": {"effort": effort}}
+        cp.fit_to_model(body, {})
+        return body.get("thinking", {}).get("type")
+
+    cases = [("medium", "medium"), ("high",), ("max", "max"), ("medium", "medium", "high"),
+             ("medium", "high", "medium")]
+    expected = {
+        "claude-sonnet-5.5": ["between_tools", "between_tools", None, None, None],
+        "claude-haiku-5.5": ["disabled", "disabled", None, None, None],
+        "claude-sonnet-5.6": [None] * 5,
+        "claude-opus-5.5": [None] * 5,
+        "claude-opus-5.6": [None] * 5,
+        "claude-sonnet-5": ["disabled"] * 5,
+    }
+    assert {m: [sent_for(m, *c) for c in cases] for m in expected} == expected
+
+
 def test_claude_version_of_a_model_id() -> None:
     old = ["claude-3.5-sonnet", "claude-opus-41", "claude-sonnet-4-20250514", "claude-haiku-4.5", "gpt-5.6"]
     new = ["claude-opus-4.7", "claude-opus-5", "claude-sonnet-5.5", "claude-haiku-5-5-20261007", "claude-fable-5.2"]
