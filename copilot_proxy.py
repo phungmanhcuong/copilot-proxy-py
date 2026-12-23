@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import email.errors
 import hmac
 import http.client
 import ipaddress
@@ -1758,6 +1759,11 @@ class UnixProxyServer(_ProxyConfig, socketserver.ThreadingMixIn, _UnixBase):  # 
                 pass
 
 
+# what the header parser reports for a line that is no header (it also checks MIME rules, which do not matter here)
+_HEADER_DEFECTS = (email.errors.MissingHeaderBodySeparatorDefect, email.errors.FirstHeaderLineIsContinuationDefect,
+                   email.errors.MisplacedEnvelopeHeaderDefect, email.errors.InvalidHeaderDefect)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = CLIENT_TIMEOUT  # for each read from and write to the client, not for the wait on Copilot
@@ -1786,6 +1792,20 @@ class Handler(BaseHTTPRequestHandler):
             self.log_message(fmt, *args)
 
     # -- one request -------------------------------------------------------
+
+    def parse_request(self) -> bool:
+        """The request line and headers. Whatever leaves unclear where this request ends also ends the connection,
+        or the rest of it would be read as a next request that a server in front has never seen."""
+        if not super().parse_request():
+            return False
+        if any(isinstance(d, _HEADER_DEFECTS) for d in self.headers.defects):
+            # a line that is no header hides every header after it, Content-Length included
+            self.send_error(400, "Malformed header line")
+            return False
+        if self.command != "POST" and (self.headers.get("Transfer-Encoding")
+                                       or self.headers.get("Content-Length", "0").strip() != "0"):
+            self.close_connection = True  # only POST routes read a body
+        return True
 
     def do_GET(self) -> None:
         self._handle(self._get)
@@ -1848,7 +1868,7 @@ class Handler(BaseHTTPRequestHandler):
                 and not self._key_ok():
             status, reason = 401, "Missing or wrong proxy key (Authorization: Bearer <key> or x-api-key)"
         if reason:
-            raise Reject(status, reason, {"Connection": "close"}, close=True)
+            raise Reject(status, reason, close=True)
 
     def _key_ok(self) -> bool:
         want = self.server.auth_token.encode()
@@ -1881,6 +1901,8 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in (extra or {}).items():
             if v:
                 self.send_header(k, v)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
         self._answered = True
