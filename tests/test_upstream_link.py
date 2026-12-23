@@ -232,3 +232,19 @@ def test_a_redirect_does_not_take_the_login_along() -> None:
     github = serve(Recorder(b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n" + location + b"\r\n\r\n"))
     status, _ = cp.http_json_request("GET", f"http://127.0.0.1:{github.port}/", {"Authorization": "token gho_x"})
     assert (status, other.received) == (302, [])
+
+
+def test_all_proxy_covers_the_calls_to_github(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the calls to Copilot already went through ALL_PROXY, or were refused for a proxy type the proxy cannot use
+    proxy = serve(Recorder(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n{\"a\": 1}"))
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALL_PROXY", f"http://127.0.0.1:{proxy.port}")
+    assert cp.http_json_request("GET", "http://github.invalid/x") == (200, {"a": 1})
+    assert proxy.received[0].startswith(b"GET http://github.invalid/x")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
+    status, body = cp.http_json_request("GET", "http://github.invalid/x")
+    assert (status, "Unsupported socks5:// proxy" in body["error"]) == (0, True)
+    monkeypatch.setenv("ALL_PROXY", "http://user:p[ss@127.0.0.1:3128")  # a "[" that is not escaped
+    status, body = cp.http_json_request("GET", "http://github.invalid/x")
+    assert (status, body["error"]) == (0, "OSError: Unreadable http proxy setting")

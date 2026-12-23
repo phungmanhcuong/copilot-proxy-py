@@ -246,8 +246,14 @@ def http_json_request(
     req_headers = {"Accept": "application/json", **({"Content-Type": "application/json"} if data else {}),
                    **(headers or {})}
     req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=_SSL))
     try:
+        target = urllib.parse.urlsplit(url)
+        upstream_proxy(target.scheme, target.hostname or "")  # refuses a proxy type that urllib would go around
+        proxies = urllib.request.getproxies()
+        if "all" in proxies:  # ALL_PROXY, which urllib reads but does not use
+            proxies.setdefault(target.scheme, proxies["all"])
+        opener = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler(proxies),
+                                             urllib.request.HTTPSHandler(context=_SSL))
         with opener.open(req, timeout=timeout) as resp:
             status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as exc:
@@ -320,7 +326,10 @@ def upstream_proxy(scheme: str, host: str) -> Optional[tuple[str, int, dict[str,
     url = proxies.get(scheme) or proxies.get("all")
     if not url:
         return None
-    p = urllib.parse.urlsplit(url if "://" in url else "//" + url)  # no scheme: parse it as host[:port]
+    try:
+        p = urllib.parse.urlsplit(url if "://" in url else "//" + url)  # no scheme: parse it as host[:port]
+    except ValueError:
+        raise OSError(f"Unreadable {scheme} proxy setting") from None
     if p.scheme not in ("http", "") or not p.hostname:
         # fail closed: going direct could bypass a required egress proxy
         raise OSError(f"Unsupported {p.scheme or 'http'}:// proxy for {scheme} (only http:// proxies)")

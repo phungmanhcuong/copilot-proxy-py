@@ -95,7 +95,7 @@ An option given on the command line wins over its variable.
 | `GH_TOKEN`, `GITHUB_TOKEN` | - | GitHub login, only with `--use-env-token` |
 | `XDG_DATA_HOME` | `~/.local/share` | Base of the default `--token-file` |
 | `XDG_CONFIG_HOME` | `~/.config` | Base of the default `--copilot-config-dir` |
-| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | - | Company HTTP proxy for every upstream call, streaming included (HTTP CONNECT tunnel; `http://user:pass@host:port` works). Other proxy schemes are refused |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` | - | Company HTTP proxy for every upstream call, streaming included (HTTP CONNECT tunnel; `http://user:pass@host:port` works). Other proxy schemes are refused |
 
 A number outside its range is raised or lowered to the nearest end of it; a value that is not a number gives the
 default.
