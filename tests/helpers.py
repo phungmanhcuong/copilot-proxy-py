@@ -215,13 +215,13 @@ class FakeTokens(cp.TokenManager):
         self._base = base
         self.refreshes = 0
 
-    def get_token(self, force_refresh: bool = False) -> tuple[str, str]:
-        self.refreshes += bool(force_refresh)
+    def get_token(self, force_refresh: bool = False, refused: Optional[str] = None) -> tuple[str, str]:
+        self.refreshes += bool(force_refresh or refused)
         return "copilot-test", self._base
 
 
 class BrokenTokens(FakeTokens):
-    def get_token(self, force_refresh: bool = False) -> tuple[str, str]:
+    def get_token(self, force_refresh: bool = False, refused: Optional[str] = None) -> tuple[str, str]:
         raise cp.UpstreamError("GitHub -> Copilot token exchange failed (500)")
 
 

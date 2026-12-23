@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 import copilot_proxy as cp
+from tests import helpers
 from tests.helpers import FakeGitHub, captured_log, copilot_token
 
 DEVICE = {
@@ -261,6 +262,47 @@ def test_slow_refresh_does_not_hold_up_requests_with_a_good_token(monkeypatch: p
         t.join()
     # eight requests refused with 401 at the same time: one exchange, not eight
     assert (got, len(exchanges)) == (["c2"] * 8, 1)
+
+
+def test_late_401_answers_do_not_throw_the_new_token_away(base: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = github(monkeypatch, *(copilot_token(f"c{i}") for i in range(1, 9)))
+    tm = cp.TokenManager("gho_x")
+    tm.get_token()
+    monkeypatch.setattr(cp, "trusted_api_url", lambda url: base)
+    guard = cp.RequestGuard(None, False, False)
+    server = helpers.serve(cp.ProxyServer(("127.0.0.1", 0), tm, cp.ModelCatalog(tm), guard, False, mode="native"))
+    post = cp.UpstreamPool.post
+
+    def refuses_c1(self: Any, _base: str, path: str, headers: dict[str, str], body: bytes) -> Any:
+        if headers["Authorization"] == "Bearer c1":
+            tm.get_token(refused="c1")  # another request had its 401 first and has replaced the token since
+            helpers.STATE["script"] = ["401"]
+        return post(self, base, path, headers, body)
+
+    monkeypatch.setattr(cp.UpstreamPool, "post", refuses_c1)
+    assert helpers.call(server, "POST", "/v1/messages", helpers.msg())[0] == 200
+    assert (tm.get_token()[0], len(fake.calls)) == ("c2", 2)
+
+
+def test_token_and_expiry_are_replaced_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = {"api": "https://api.githubcopilot.com"}
+    github(monkeypatch, copilot_token("c1", lifetime=0.05, endpoints=api), copilot_token("c2", endpoints=api))
+    tm = cp.TokenManager("gho_x")
+    tm.get_token()
+    time.sleep(0.1)
+    got: list[str] = []
+    trusted = cp.trusted_api_url
+
+    def meanwhile(url: Any) -> Any:  # called in the middle of the exchange
+        reader = threading.Thread(target=lambda: got.append(tm.get_token()[0]))
+        reader.start()
+        reader.join(0.2)
+        return trusted(url)
+
+    monkeypatch.setattr(cp, "trusted_api_url", meanwhile)
+    tm.get_token()
+    time.sleep(0.1)
+    assert set(got) == {"c2"}, "a request got the expired token"
 
 
 def test_parallel_requests_share_one_failed_exchange(monkeypatch: pytest.MonkeyPatch) -> None:

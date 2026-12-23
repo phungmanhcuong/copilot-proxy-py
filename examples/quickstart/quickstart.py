@@ -15,7 +15,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import copilot_proxy as cp  # noqa: E402
@@ -58,7 +58,7 @@ class FakeLogin(cp.TokenManager):
         super().__init__("no-login")
         self.base = base
 
-    def get_token(self, force_refresh: bool = False) -> tuple[str, str]:
+    def get_token(self, force_refresh: bool = False, refused: Optional[str] = None) -> tuple[str, str]:
         return "fake-copilot-token", self.base
 
 

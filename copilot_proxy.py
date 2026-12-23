@@ -681,33 +681,36 @@ class TokenManager:
         self.github_token = github_token
         self.show_token = show_token
         self._lock = threading.Lock()
-        self._token: Optional[str] = None
-        self._expires_at = 0.0
+        # (token, API base URL, time it expires): replaced as a whole, so that it can be read without the lock
+        self._current: tuple[Optional[str], str, float] = (
+            None, COPILOT_API_URLS.get(account_type, COPILOT_API_URLS["individual"]), 0.0)
         self._failed_at, self._failure = 0.0, ""  # the last failed exchange (monotonic time, message)
-        self._base_url = COPILOT_API_URLS.get(account_type, COPILOT_API_URLS["individual"])
         self._stop = threading.Event()
 
     @property
     def api_base_url(self) -> str:
-        return self._base_url
+        return self._current[1]
 
-    def get_token(self, force_refresh: bool = False) -> tuple[str, str]:
-        """(Copilot token, API base URL). Raises UpstreamError when the token exchange fails. The lock is only for
-        an exchange: while a slow one runs in the background, requests go on with the token that is still good."""
-        known = self._token
-        if not force_refresh and known and time.time() < self._expires_at - 60:
-            return known, self._base_url
+    def get_token(self, force_refresh: bool = False, refused: Optional[str] = None) -> tuple[str, str]:
+        """(Copilot token, API base URL). `refused`: the token Copilot answered 401 to; only when that is still the
+        current one is it exchanged. Raises UpstreamError when the token exchange fails. The lock is only for an
+        exchange: while a slow one runs in the background, requests go on with the token that is still good."""
+        known, base, expires_at = self._current
+        force_refresh = force_refresh or (refused is not None and refused == known)
+        if not force_refresh and known and time.time() < expires_at - 60:
+            return known, base
         asked = time.monotonic()
         with self._lock:
-            if self._token and self._token != known:  # another thread replaced it while this one waited
-                return self._token, self._base_url
+            token, new_base, _ = self._current
+            if token and token != known:  # another thread replaced it while this one waited
+                return token, new_base
             try:
                 if self._failed_at > asked:  # or failed to: ten requests must not wait for ten timeouts in a row
                     raise UpstreamError(self._failure)
                 return self._refresh_locked()
             except UpstreamError:
-                if known and not force_refresh and time.time() < self._expires_at:
-                    return known, self._base_url  # in its last minute, but still good
+                if known and not force_refresh and time.time() < expires_at:
+                    return known, base  # in its last minute, but still good
                 raise
 
     def _refresh_locked(self) -> tuple[str, str]:
@@ -717,29 +720,29 @@ class TokenManager:
             self._failed_at = time.monotonic()
             self._failure = f"GitHub -> Copilot token exchange failed ({status}): {str(data)[:300]}"
             raise UpstreamError(self._failure)
+        token, base = data["token"], self.api_base_url
         exp = data.get("expires_at")
         if isinstance(exp, (int, float)) and exp > time.time():
-            self._expires_at = float(exp)
+            expires_at = float(exp)
         else:
-            self._expires_at = time.time() + int(data.get("refresh_in", 1500))
+            expires_at = time.time() + int(data.get("refresh_in", 1500))
         api = _dict_get(data, "endpoints").get("api")
         if api and trusted_api_url(api):
-            self._base_url = trusted_api_url(api) or self._base_url
+            base = trusted_api_url(api) or base
         elif api:  # the Copilot token and every prompt go to this address: never to an unexpected one
             LOG.warning("Ignoring the API address in GitHub's answer (%s): not https on a GitHub Copilot host", api)
-        self._token = data["token"]  # last: get_token reads these without the lock
-        LOG.info("Copilot token refreshed (base=%s, expires_in=%ds)",
-                 self._base_url, int(self._expires_at - time.time()))
+        self._current = (token, base, expires_at)
+        LOG.info("Copilot token refreshed (base=%s, expires_in=%ds)", base, int(expires_at - time.time()))
         if self.show_token:
-            LOG.info("Copilot token: %s", self._token)
-        return self._token, self._base_url
+            LOG.info("Copilot token: %s", token)
+        return token, base
 
     def start_background_refresh(self) -> None:
         self.get_token(force_refresh=True)
 
         def loop() -> None:
             while not self._stop.is_set():
-                wait = max(30.0, self._expires_at - time.time() - 90.0)
+                wait = max(30.0, self._current[2] - time.time() - 90.0)
                 if self._stop.wait(timeout=wait):
                     break
                 try:
@@ -866,7 +869,7 @@ class ModelCatalog:
             token, base = self.tm.get_token()
             status, data = http_json_request("GET", f"{base}/models", self.tm.copilot_headers(token))
             if status == 401:
-                token, base = self.tm.get_token(force_refresh=True)
+                token, base = self.tm.get_token(refused=token)
                 status, data = http_json_request("GET", f"{base}/models", self.tm.copilot_headers(token))
         except UpstreamError as exc:
             status, data = 0, {"error": str(exc)}
@@ -2168,17 +2171,16 @@ class Handler(BaseHTTPRequestHandler):
         """POST to Copilot. Retries once on 401 (token refresh) and up to RETRIES times on 429/5xx, before any
         byte reaches the client, so Claude Code does not re-send the whole prompt after a long backoff."""
         body = _dumps(payload)
-        refreshed = force = False
+        refused: Optional[str] = None
         retries = 0
         while True:
-            token, base = self.server.tm.get_token(force_refresh=force)
-            force = False
+            token, base = self.server.tm.get_token(refused=refused)
             headers = {**self.server.tm.copilot_headers(token, agent, vision), **(extra_headers or {})}
             up = UPSTREAM.post(base, path, headers, body)
             self._upstreams.append(up)
             wait = None
-            if up.status == 401 and not refreshed:
-                refreshed = force = True
+            if up.status == 401 and refused is None:
+                refused = token
                 wait = 0.0
                 LOG.warning("Copilot 401; refreshing token and retrying")
             elif up.status in RETRY_STATUSES and retries < RETRIES:
