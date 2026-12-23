@@ -2292,11 +2292,15 @@ class Handler(BaseHTTPRequestHandler):
         check_messages_request(payload)
         model = self.server.catalog.resolve_model(str(payload.get("model") or ""))
         if self.server.count_native(model):
-            body = {k: payload[k] for k in ("system", "messages", "tools", "tool_choice", "thinking") if k in payload}
-            body["model"] = model
+            fields = ("system", "messages", "tools", "tool_choice", "thinking")
+            body: dict[str, Any] = {**{k: payload[k] for k in fields if k in payload}, "model": model}
+            # fitted like the request it stands for, or Copilot refuses it and the count is only an estimate
+            body["max_tokens"] = payload.get("max_tokens") or 32000  # read by fit_to_model; not a field of this route
+            removed = fit_to_model(body, self.server.catalog.supports(model))
+            del body["max_tokens"]
             try:
                 up = self._copilot("/v1/messages/count_tokens", body, False, anthropic_flags(body)[1],
-                                   self._native_headers())
+                                   self._native_headers(without_per_turn=removed))
                 count = _json_object(up.body()).get("input_tokens")
                 if up.status == 200 and isinstance(count, int):
                     self._send_json(200, {"input_tokens": count})

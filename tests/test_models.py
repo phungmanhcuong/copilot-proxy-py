@@ -266,6 +266,22 @@ def test_per_turn_effort_message(fit: Any) -> None:
     )
 
 
+def test_token_count_is_fitted_like_the_request(fit: Any) -> None:
+    # Claude Code's settings, on a model without adaptive thinking or effort: Copilot refuses them (400)
+    count = {"model": HAIKU, "messages": per_turn("medium"), "thinking": ADAPTIVE}
+    headers = {"anthropic-beta": "a-1,per-turn-control-2026-07-01"}
+    assert json.loads(call(fit, "POST", "/v1/messages/count_tokens", count, headers)[2]) == {"input_tokens": 42}
+    _, body, hdr = STATE["seen"][-1]
+    assert (body, {k.lower(): v for k, v in hdr.items()}["anthropic-beta"]) == (
+        {
+            "model": "claude-haiku-4.5",
+            "messages": tool_history(1),
+            "thinking": {"type": "enabled", "display": "omitted", "budget_tokens": 30976},
+        },
+        "a-1",
+    )
+
+
 def test_55_models_listed_and_mapped(p55: Any) -> None:
     s, _, b = call(p55, "GET", "/v1/models")
     listed = json.loads(b)["data"]
