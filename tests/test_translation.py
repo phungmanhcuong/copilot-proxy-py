@@ -289,3 +289,15 @@ def test_tool_arguments_in_a_response() -> None:
         return answer["content"][0]["input"]
 
     assert [arguments(raw) for raw in ({"a": 1}, '{"a": 2}', "  ", None)] == [{"a": 1}, {"a": 2}, {}, {}]
+
+
+def test_tool_call_cut_off_by_the_output_limit_is_not_reported_as_complete() -> None:
+    half = [{"index": 0, "id": "c1", "function": {"name": "Write", "arguments": '{"path":"a","content":"hal'}}]
+    whole = cp.openai_to_anthropic_response(
+        {"choices": [{"message": {"tool_calls": half}, "finish_reason": "length"}]}, "m"
+    )
+    tr = cp.StreamTranslator("m")
+    out = tr.feed({"choices": [{"delta": {"tool_calls": half}}]})
+    out += tr.feed({"choices": [{"delta": {}, "finish_reason": "length"}]}) + tr.finalize()
+    streamed = [d["delta"]["stop_reason"] for e, d in events(out) if e == "message_delta"]
+    assert (whole["stop_reason"], streamed) == ("max_tokens", ["max_tokens"])

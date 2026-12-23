@@ -1092,7 +1092,14 @@ FINISH_MAP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_us
               "function_call": "tool_use", "content_filter": "end_turn"}
 
 
-def map_finish_reason(reason: Optional[str]) -> str:
+# the answer stopped early: its last tool call can be incomplete, so the client must not be told to run it
+CUT_SHORT = ("length", "content_filter")
+
+
+def map_finish_reason(reason: Optional[str], has_tools: bool = False) -> str:
+    """`has_tools`: the answer holds tool calls. Copilot does not always say so in its reason."""
+    if has_tools and reason not in CUT_SHORT:
+        return "tool_use"
     return FINISH_MAP.get(reason or "", "end_turn")
 
 
@@ -1153,12 +1160,11 @@ def openai_to_anthropic_response(resp: dict[str, Any], model: str) -> dict[str, 
             fn = _dict_get(tc, "function")
             blocks.append({"type": "tool_use", "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:16]}",
                            "name": fn.get("name", ""), "input": _parse_args(fn.get("arguments"))})
-    if any(b["type"] == "tool_use" for b in blocks):
-        finish = "tool_calls"
+    has_tools = any(b["type"] == "tool_use" for b in blocks)
     if not blocks:
         blocks.append({"type": "text", "text": ""})
     return {"id": _msg_id(resp.get("id")), "type": "message", "role": "assistant", "model": model,
-            "content": blocks, "stop_reason": map_finish_reason(finish), "stop_sequence": None,
+            "content": blocks, "stop_reason": map_finish_reason(finish, has_tools), "stop_sequence": None,
             "usage": anthropic_usage(resp.get("usage"))}
 
 
@@ -1178,12 +1184,11 @@ class StreamTranslator:
         self.msg_id = _msg_id(None)
         self.started = False
         self.finished = False
-        self.finish_seen = False  # Copilot sent a finish_reason: the answer is complete
+        self.finish: Optional[str] = None  # Copilot's finish_reason; once it is there the answer is complete
         self.next_index = 0
         self.open_index: Optional[int] = None
         self.open_type: Optional[str] = None
         self.tools: dict[int, dict[str, Any]] = {}
-        self.stop_reason = "end_turn"
         self.usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
 
     def _start(self, ev: list[bytes]) -> None:
@@ -1241,8 +1246,7 @@ class StreamTranslator:
                 if isinstance(fn.get("arguments"), str):
                     slot["args"].append(fn["arguments"])
             if choice.get("finish_reason"):
-                self.finish_seen = True
-                self.stop_reason = map_finish_reason(choice["finish_reason"])
+                self.finish = str(choice["finish_reason"])
         return ev
 
     def finalize(self) -> list[bytes]:
@@ -1262,10 +1266,9 @@ class StreamTranslator:
             ev.append(sse("content_block_delta", {"type": "content_block_delta", "index": idx,
                                                   "delta": {"type": "input_json_delta", "partial_json": args}}))
             ev.append(sse("content_block_stop", {"type": "content_block_stop", "index": idx}))
-        if self.tools:
-            self.stop_reason = "tool_use"
+        stop_reason = map_finish_reason(self.finish, bool(self.tools))
         ev.append(sse("message_delta", {"type": "message_delta",
-                                        "delta": {"stop_reason": self.stop_reason, "stop_sequence": None},
+                                        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
                                         "usage": self.usage}))
         ev.append(sse("message_stop", {"type": "message_stop"}))
         return ev
@@ -2209,7 +2212,7 @@ class Handler(BaseHTTPRequestHandler):
             if chunk.get("error"):
                 raise stream_error(chunk["error"])
             self._chunk(b"".join(tr.feed(chunk)))
-        if not (done or tr.finish_seen):
+        if not (done or tr.finish):
             raise UpstreamError("Copilot closed the stream before the answer was complete")
         self._chunk(b"".join(tr.finalize()))
         self._end_chunks()
