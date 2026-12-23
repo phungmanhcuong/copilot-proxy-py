@@ -97,6 +97,11 @@ def test_copilot_token_check_tells_an_outage_from_a_refusal(monkeypatch: pytest.
     github(monkeypatch, (0, {"error": "TimeoutError: timed out"}))
     with pytest.raises(cp.UpstreamError, match="Cannot reach https://api.github.com: TimeoutError"):
         cp.copilot_token_works("gho_x")
+    # GitHub is there but cannot answer: a new device login would not help
+    github(monkeypatch, (503, {"error": "Unicorn!"}), (429, {}))
+    for status in (503, 429):
+        with pytest.raises(cp.UpstreamError, match=f"cannot check the login now .{status}."):
+            cp.copilot_token_works("gho_x")
 
 
 def test_editor_login_first_working_token_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

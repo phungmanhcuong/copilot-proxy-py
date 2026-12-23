@@ -538,11 +538,13 @@ def save_github_token(path: Path, token: str) -> None:
 
 def copilot_token_works(github_token: str) -> tuple[bool, int]:
     """Whether GitHub exchanges this login for a Copilot token. Raises UpstreamError when GitHub cannot be
-    reached, so that an outage is not taken for a rejected login."""
+    reached or fails itself (429, 5xx), so that an outage is not taken for a rejected login."""
     status, data = http_json_request(
         "GET", f"{GITHUB_API_BASE_URL}/copilot_internal/v2/token", github_headers(github_token))
     if status == 0:
         raise UpstreamError(f"Cannot reach {GITHUB_API_BASE_URL}: {data.get('error')}")
+    if status in RETRY_STATUSES:
+        raise UpstreamError(f"GitHub cannot check the login now ({status}); try again later")
     return status == 200 and "token" in data, status
 
 
