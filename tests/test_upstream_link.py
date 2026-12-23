@@ -249,3 +249,18 @@ def test_all_proxy_covers_the_calls_to_github(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("ALL_PROXY", "http://user:p[ss@127.0.0.1:3128")  # a "[" that is not escaped
     status, body = cp.http_json_request("GET", "http://github.invalid/x")
     assert (status, body["error"]) == (0, "OSError: Unreadable http proxy setting")
+
+
+def test_an_answer_sent_before_the_whole_body_was_read_is_passed_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = serve(Recorder(b"HTTP/1.1 413 Too Large\r\nContent-Length: 9\r\n\r\ntoo large"))
+    send = http.client.HTTPConnection.send
+
+    def hung_up_during_the_body(self: http.client.HTTPConnection, data: Any) -> None:
+        send(self, data)
+        if data == b"{}":
+            raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "send", hung_up_during_the_body)
+    pool = cp.UpstreamPool()
+    up = pool.post(f"http://127.0.0.1:{server.port}", "/v1/messages", {}, b"{}")
+    assert (up.status, up.body(), len(server.received), pool._idle) == (413, b"too large", 1, {})

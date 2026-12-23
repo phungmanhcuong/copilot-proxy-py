@@ -463,14 +463,28 @@ class UpstreamPool:
         while True:
             link = link or _connect(base_url)
             try:
-                link.http.request("POST", link.prefix + path, body=body, headers={**headers, **link.headers})
-                return UpstreamResponse(self, base_url, link, link.http.getresponse())
+                cut_off = self._send(link, path, headers, body, reused)
+                resp = link.http.getresponse()
+                resp.will_close = resp.will_close or cut_off
+                return UpstreamResponse(self, base_url, link, resp)
             except BaseException as exc:
                 link.http.close()
                 # Copilot can close a kept connection just as the request goes out: once more, on a new one
                 if not (reused and isinstance(exc, self.STALE)):
                     raise
                 link, reused = None, False
+
+    @staticmethod
+    def _send(link: _Link, path: str, headers: dict[str, str], body: bytes, reused: bool) -> bool:
+        """Send the request. True: Copilot hung up before it had the whole body, on a new connection. It then has
+        usually sent the reason first (413, too large), which is worth more to the client than "Broken pipe"."""
+        try:
+            link.http.request("POST", link.prefix + path, body=body, headers={**headers, **link.headers})
+        except (BrokenPipeError, ConnectionResetError):
+            if reused:
+                raise
+            return True
+        return False
 
     def _take(self, key: str) -> Optional[_Link]:
         while True:
