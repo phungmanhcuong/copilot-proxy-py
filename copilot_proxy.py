@@ -1987,7 +1987,7 @@ class Handler(BaseHTTPRequestHandler):
         """Decides how the body is framed, then reads it: _read_chunked or _read_sized."""
         codings = [t.strip().lower() for h in (self.headers.get_all("Transfer-Encoding") or []) for t in h.split(",")]
         lengths = {v.strip() for v in (self.headers.get_all("Content-Length") or [])}
-        if codings and codings[-1] != "chunked":
+        if codings and codings != ["chunked"]:
             raise bad_body(400, "Unsupported Transfer-Encoding")
         if codings and lengths:  # two ways to find the end of the body: a server in front could pick the other
             raise bad_body(400, "Content-Length and Transfer-Encoding together")
@@ -2002,7 +2002,7 @@ class Handler(BaseHTTPRequestHandler):
         value = lengths.pop()
         if lengths or not (value.isascii() and value.isdigit()):  # two different values, or not a number
             raise bad_body(400, "Bad Content-Length")
-        if int(value) > MAX_BODY:
+        if len(value) > 15 or int(value) > MAX_BODY:  # int() refuses a number of thousands of digits
             raise bad_body(413, f"Request body over {MAX_BODY} bytes")
         raw = self.rfile.read(int(value))
         if len(raw) != int(value):

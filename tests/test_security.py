@@ -344,6 +344,20 @@ def test_reset_connection_leaves_no_traceback(proxy: Any, monkeypatch: pytest.Mo
     )
 
 
+def test_request_framing_that_servers_can_read_in_two_ways(proxy: Any) -> None:
+    chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (len(BODY), BODY)
+    next_request = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    got = {}
+    for name, request in {
+        "unknown coding": HEAD + b"Transfer-Encoding: xyz, chunked\r\n\r\n" + chunked,
+        "chunked twice": HEAD + b"Transfer-Encoding: chunked, chunked\r\n\r\n" + chunked,
+        "endless length": HEAD + b"Content-Length: " + b"9" * 5000 + b"\r\n\r\n",
+    }.items():
+        answer = raw_exchange(proxy, request + next_request, quiet=0.5)
+        got[name] = [int(part.split()[0]) for part in answer.split(b"HTTP/1.1 ")[1:]]
+    assert got == {"unknown coding": [400], "chunked twice": [400], "endless length": [413]}
+
+
 def test_body_is_never_read_as_the_next_request(proxy: Any) -> None:
     inner = b"POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"
     length = b"Content-Length: %d\r\n" % len(inner)
