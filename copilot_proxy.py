@@ -1089,7 +1089,7 @@ def anthropic_to_openai_request(
 # ---------------------------------------------------------------------------
 
 FINISH_MAP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use",
-              "function_call": "tool_use", "content_filter": "end_turn"}
+              "function_call": "tool_use", "content_filter": "refusal"}
 
 
 # the answer stopped early: its last tool call can be incomplete, so the client must not be told to run it

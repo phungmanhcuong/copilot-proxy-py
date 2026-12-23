@@ -276,7 +276,7 @@ def test_usage_translation() -> None:
         "end_turn",
         "max_tokens",
         "tool_use",
-        "end_turn",
+        "refusal",  # the filter cut the answer off; end_turn would present it as complete
         "end_turn",
         "end_turn",
     ]
