@@ -1561,11 +1561,12 @@ def count_tool_uses(body: dict[str, Any]) -> int:
     return sum(1 for m in _dicts(body.get("messages")) for b in _dicts(m.get("content")) if b.get("type") == "tool_use")
 
 
-def context_management_for(body: dict[str, Any], mode: str, steady: bool = False) -> Optional[dict[str, Any]]:
+def context_management_for(body: dict[str, Any], mode: str, steady: bool = False,
+                           minimum: bool = True) -> Optional[dict[str, Any]]:
     """The `context_management` block to send on a native request, or None to leave the body as it is.
     Edits the client already asked for are kept unchanged; the proxy only adds an edit type the client did not
     send (clear_thinking first, as the API requires). `steady`: the server itself keeps the cleared part
-    unchanged between two clearings; see Handler._note_edits."""
+    unchanged between two clearings; see Handler._note_edits. `minimum`: the server knows clear_at_least."""
     own = body.get("context_management")
     if mode == "off" or (own is not None and not (isinstance(own, dict) and isinstance(own.get("edits"), list))):
         return None
@@ -1587,9 +1588,15 @@ def context_management_for(body: dict[str, Any], mode: str, steady: bool = False
         # few huge results can still pass the trigger, so clear per turn
         n_clear = max(0, n_tool_uses - CLEAR_KEEP)
     if mode in ("tools", "both") and n_clear and "clear_tool_uses_20250919" not in types:
-        edits.append({"type": "clear_tool_uses_20250919",
-                      "trigger": {"type": "input_tokens", "value": CLEAR_TRIGGER},
-                      "keep": {"type": "tool_uses", "value": n_tool_uses - n_clear}})
+        edit = {"type": "clear_tool_uses_20250919",
+                "trigger": {"type": "input_tokens", "value": CLEAR_TRIGGER},
+                "keep": {"type": "tool_uses", "value": n_tool_uses - n_clear}}
+        if minimum and "haiku" not in str(body.get("model")):
+            # What the model wrote itself is never cleared. When that alone is near the trigger, the server would clear
+            # one more small result on every turn, and write the whole prompt to the cache again. (On Haiku 5.5 every
+            # clearing is worth it: above 100,000 tokens Copilot charges five times the price.)
+            edit["clear_at_least"] = {"type": "input_tokens", "value": CLEAR_TRIGGER // 2}
+        edits.append(edit)
         added = True
     return {**(own or {}), "edits": edits} if added else None
 
@@ -1597,7 +1604,8 @@ def context_management_for(body: dict[str, Any], mode: str, steady: bool = False
 def context_edit_refused(status: int, raw: bytes) -> bool:
     low = raw[:2000].lower()
     return status == 400 and any(s in low for s in (b"context_management", b"context management",
-                                                    b"context-management", b"clear_tool_uses", b"clear_thinking"))
+                                                    b"context-management", b"clear_tool_uses", b"clear_thinking",
+                                                    b"clear_at_least"))
 
 
 def tool_uses_to_clear(body: dict[str, Any], cm: Any) -> int:
@@ -1764,6 +1772,7 @@ class _ProxyConfig:
         self.auth_token: Optional[str] = None   # required client key (Authorization: Bearer / x-api-key)
         self.context_edit = "off"               # off | tools | thinking | both
         self.no_context_edit: set[str] = set()  # models that refused context_management
+        self.no_clear_minimum: set[str] = set()  # models that refused clear_at_least in it
         self.steady_clearing: dict[str, int] = {}  # models whose server holds the cleared part: see _note_edits
         self.is_unix = False
 
@@ -2338,7 +2347,7 @@ class Handler(BaseHTTPRequestHandler):
         if own_cm is not None:
             LOG.debug("client context_management: %s", json.dumps(own_cm)[:500])
         cm = None if model in srv.no_context_edit else context_management_for(
-            body, srv.context_edit, model in srv.steady_clearing)
+            body, srv.context_edit, model in srv.steady_clearing, model not in srv.no_clear_minimum)
         self._asked_to_clear = 0
         if cm:
             self._asked_to_clear = tool_uses_to_clear(body, cm) - tool_uses_to_clear(body, own_cm)
@@ -2363,7 +2372,9 @@ class Handler(BaseHTTPRequestHandler):
         self._asked_to_clear = 0
         LOG.warning("Copilot rejected the added context_management for %s (%s); resending without it",
                     model, refusal[:200])
-        if any(s in refusal.lower() for s in (b"does not support", b"not supported", b"unsupported")):
+        if b"clear_at_least" in refusal:
+            self.server.no_clear_minimum.add(model)
+        elif any(s in refusal.lower() for s in (b"does not support", b"not supported", b"unsupported")):
             self.server.no_context_edit.add(model)
         if own_cm is None:
             del body["context_management"]

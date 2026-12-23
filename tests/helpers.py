@@ -86,6 +86,7 @@ SCRIPTED_ERRORS: dict[str, tuple[int, Any, dict[str, str]]] = {
 # only for a request that carries context_management
 CONTEXT_EDIT_ERRORS = {
     "cm-refused": "context_management: Extra inputs are not permitted",
+    "no-minimum": 'json: unknown field "clear_at_least"',
     "cm-unsupported": "this model does not support context_management",
 }
 NATIVE_ANSWER = {

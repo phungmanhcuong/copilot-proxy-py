@@ -179,3 +179,42 @@ def test_steps_again_when_the_server_clears_anew_on_every_turn(base: str, monkey
     for n in range(24, 29):
         call(p, "POST", "/v1/messages", msg(messages=tool_history(n)))
     assert kept == [3, 3, 3, 3] + [3, 3, 6, 7, 8]
+
+
+def clearings(edits: list[dict[str, Any]], own: int, result: int) -> int:
+    """How often Anthropic's API clears in a session (its rule, asked with count_tokens, 2026-12): it replays the
+    conversation, clears all but `keep` results where the prompt passes the trigger, and then leaves that part alone.
+    `own`: tokens the model wrote itself, never cleared. `result`: tokens of each tool result. One edit per turn."""
+    times = cleared = 0
+    for turn, edit in enumerate(edits, 1):
+        more = turn - edit["keep"]["value"] - cleared
+        if own + (turn - cleared) * result > edit["trigger"]["value"] and more > 0 \
+                and more * result >= edit.get("clear_at_least", {"value": 0})["value"]:
+            times, cleared = times + 1, cleared + more
+    return times
+
+
+@pytest.mark.usefixtures("default_steps")
+def test_a_clearing_has_to_be_worth_a_new_cache() -> None:
+    def session(model: str, own: int, **known: bool) -> int:
+        edits = [cp.context_management_for({"model": model, "messages": tool_history(n)}, "tools", True, **known)
+                 for n in range(4, 60)]
+        return clearings([{"keep": {"value": 99}, "trigger": {"value": 1}}] * 3 + [e["edits"][0] for e in edits if e],
+                         own, 1500)
+
+    # 98,000 tokens of its own code and small tool results: without the minimum one clearing on each of 50 turns
+    assert session("claude-sonnet-5.6", 98000, minimum=False) > 50
+    assert session("claude-sonnet-5.6", 98000) == 1
+    # Haiku costs five times as much above the trigger: there each clearing pays
+    assert session("claude-haiku-5.5", 98000) > 50
+
+
+def test_server_that_does_not_know_the_minimum(base: str) -> None:
+    p = start_proxy(base)
+    p.context_edit = "tools"
+    STATE["script"], mark = ["no-minimum"], len(STATE["seen"])
+    for _ in range(2):
+        assert call(p, "POST", "/v1/messages", msg(messages=tool_history(13)))[0] == 200
+    edits = [(x[1].get("context_management") or {"edits": [None]})["edits"][0] for x in seen_since(mark)]
+    # refused, then as the client wrote it; from the next request on the edit goes without the minimum
+    assert [e and "clear_at_least" in e for e in edits] == [True, None, False]
