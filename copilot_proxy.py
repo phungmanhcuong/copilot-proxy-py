@@ -1650,7 +1650,10 @@ def anthropic_error(status: int, message: str) -> dict[str, Any]:
     return {"type": "error", "error": {"type": ERROR_TYPES.get(status, "api_error"), "message": message}}
 
 
-_WHOLE_EVENTS = re.compile(rb".*\n\r?\n", re.DOTALL)  # an SSE event ends with an empty line
+def events_end(data: bytearray, start: int) -> int:
+    """Where the last whole SSE event in `data` ends (at an empty line), 0 when none ends after `start`."""
+    lf, crlf = data.rfind(b"\n\n", start), data.rfind(b"\n\r\n", start)
+    return max(lf + 2 if lf >= 0 else 0, crlf + 3 if crlf >= 0 else 0)
 
 
 class Reject(Exception):
@@ -2034,14 +2037,15 @@ class Handler(BaseHTTPRequestHandler):
                     on_data(_json_object(line[5:]))
 
         self._begin_sse()
-        tail = b""
+        held = bytearray()  # the event that is not complete yet
         for block in up.blocks():
-            data = tail + block
-            whole = _WHOLE_EVENTS.match(data)
-            end = whole.end() if whole else 0
-            forward(data[:end])
-            tail = data[end:]
-        forward(tail)
+            held += block
+            # only the new part is searched, or an event of some MB in small pieces takes seconds
+            end = events_end(held, max(0, len(held) - len(block) - 2))
+            if end:
+                forward(bytes(held[:end]))
+                del held[:end]
+        forward(bytes(held))
         self._end_chunks()
 
     # -- request -----------------------------------------------------------

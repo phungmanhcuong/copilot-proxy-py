@@ -4,6 +4,7 @@ forwarded stream for token counts, and the image check of a request."""
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Iterator
 
 import pytest
@@ -81,6 +82,13 @@ def test_stream_scan_finds_the_same_events_wherever_the_pieces_are_cut() -> None
     assert [e["type"] for e in expected] == ["message_start", "content_block_delta", "message_delta"]
     for pieces in [[STREAM], *splits(STREAM), [bytes([b]) for b in STREAM]]:
         assert relay(pieces) == (STREAM, expected), pieces
+
+
+def test_an_event_of_some_megabytes_in_small_pieces_is_forwarded_at_once() -> None:
+    event = b'data: {"x":"' + b"a" * (4 << 20) + b'"}\r\n\r\ndata: [DONE]\n\n'
+    start = time.monotonic()
+    assert relay([event[i:i + 1400] for i in range(0, len(event), 1400)]) == (event, [])
+    assert time.monotonic() - start < 2  # 0.02 s; it was 8.6 s when each piece copied all before it
 
 
 IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
