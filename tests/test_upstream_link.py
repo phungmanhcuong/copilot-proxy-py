@@ -224,6 +224,7 @@ def test_log_lines_are_made_printable() -> None:
     assert log_filter.filter(record) is True  # arguments that do not fit the message: the message alone is kept
     assert (record.msg, record.args) == ("%d models\\x1b[2J", ())
     assert cp.printable("a\rb\u202ec\nd") == "a\\x0db\\u202ec\\x0ad"
+    assert cp.printable("\u061c\u200e\u200f") == "\\u061c\\u200e\\u200f"
 
 
 def test_a_redirect_does_not_take_the_login_along() -> None:

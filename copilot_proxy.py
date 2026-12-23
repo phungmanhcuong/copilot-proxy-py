@@ -145,7 +145,8 @@ CLEAR_STEP = _env_int("COPILOT_PROXY_CLEAR_STEP", 10, 1, 1000)
 LOG = logging.getLogger("copilot-proxy")
 
 _UNSAFE = {c: "\\x%02x" % c for c in (*range(0x20), *range(0x7f, 0xa0))}
-_UNSAFE.update({c: "\\u%04x" % c for c in (0x2028, 0x2029, *range(0x202a, 0x202f), *range(0x2066, 0x206a))})
+_UNSAFE.update({c: "\\u%04x" % c
+                for c in (0x61c, 0x200e, 0x200f, 0x2028, 0x2029, *range(0x202a, 0x202f), *range(0x2066, 0x206a))})
 
 
 def printable(value: Any) -> str:
